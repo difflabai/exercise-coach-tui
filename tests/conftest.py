@@ -3,15 +3,20 @@
 Hermetic rules enforced here:
 - no test ever touches the real ~/.local/share/exercise-coach (``isolated_state``,
   autouse, plus an XDG_DATA_HOME override set *before* exercise_coach imports),
-- no test ever spawns a sound/TTS subprocess (``no_audio``, autouse),
+- no test ever spawns a sound/TTS subprocess, or leaves a speech thread behind
+  (``no_audio``, autouse),
+- no test sees the real home directory, clipboard, or Mattermost token,
 - no test needs a TTY (screens/player get an injected ``read_key``),
 - no test sleeps real time (``FakeClock.sleep`` just advances the fake clock).
 """
 
 import json
 import os
+import signal
 import subprocess
+import sys
 import tempfile
+import threading
 import types
 from dataclasses import dataclass
 from io import StringIO
@@ -25,6 +30,8 @@ os.environ["XDG_DATA_HOME"] = tempfile.mkdtemp(prefix="exercise-coach-tests-xdg-
 # but set a throwaway here too so nothing can ever touch the real ~/.config
 # (isolated_state then re-points it at the per-test tmp_path).
 os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp(prefix="exercise-coach-tests-xdg-config-")
+# Same for the cache of rendered speech (voice.py, also read live).
+os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="exercise-coach-tests-xdg-cache-")
 
 # Color-forcing env vars make Rich emit ANSI into capsys regardless of the
 # fake terminals the tests set up (e.g. `FORCE_COLOR=3 pytest` broke the
@@ -40,9 +47,9 @@ os.environ.pop("COLORTERM", None)
 import pytest
 from rich.console import Console
 from rich.live import Live
+from rich.text import Text
 
-from exercise_coach import audio, buddy, screens, state, tts, ui
-from exercise_coach import player as player_mod
+from exercise_coach import audio, buddy, finish, screens, share, state, tts, ui, watch
 from exercise_coach import settings as user_settings
 from exercise_coach.cassette import load_cassette_from_dict
 from exercise_coach.models import Cassette
@@ -70,11 +77,28 @@ def isolated_state(monkeypatch, tmp_path):
     data_dir = tmp_path / "exercise-coach-data"
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    # ~/Downloads is watched for workouts, and a token found here would post.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("EXERCISE_COACH_MATTERMOST_TOKEN", raising=False)
     monkeypatch.setattr(state, "DATA_DIR", data_dir)
     monkeypatch.setattr(state, "STATE_FILE", data_dir / ".workout_state.json")
     monkeypatch.setattr(state, "LOG_FILE", data_dir / "workout_log.txt")
     monkeypatch.setattr(state, "_LEGACY_DIR", tmp_path / "legacy")
     return data_dir
+
+
+@pytest.fixture(autouse=True)
+def clipboard(monkeypatch):
+    """What the screens copied, instead of the real clipboard."""
+    copied: list[str] = []
+
+    def copy(text: str) -> str:
+        copied.append(text)
+        return "test"
+
+    _patch_importers(monkeypatch, share, "copy_to_clipboard", copy)
+    return copied
 
 
 @pytest.fixture(autouse=True)
@@ -126,9 +150,9 @@ def reset_buddy_state():
 class AudioLog:
     """What would have been played/spoken during a test.
 
-    - ``spoken``: every TTS line, in order (say/say_sync/speak all funnel here).
-    - ``sounds``: marker byte-strings for each chime, in order:
-      b"set_complete", b"group_complete", b"rest_done", b"rest_warning".
+    - ``spoken``: every TTS line, in order (say and speak both funnel here).
+    - ``sounds``: marker byte-strings for each chime, in order: the name of its
+      sound_* function without the prefix, e.g. b"set_complete", b"rest_done".
     """
 
     def __init__(self) -> None:
@@ -136,11 +160,26 @@ class AudioLog:
         self.sounds: list[bytes] = []
 
 
+SOUND_NAMES = [name for name in vars(audio) if name.startswith("sound_")]
+AUDIO_THREADS = {"speech", "prerender", "chime-reaper"}
+
+
+def _patch_importers(monkeypatch, source, name, value) -> None:
+    """Replace `name` in every coach module that imported it from `source`
+    (which itself keeps the real one, for the tests of `source`)."""
+    for module_name, module in list(sys.modules.items()):
+        if (
+            module_name.startswith("exercise_coach.") and module is not source
+            and hasattr(module, name)
+        ):
+            monkeypatch.setattr(module, name, value)
+
+
 @pytest.fixture(autouse=True)
 def no_audio(monkeypatch):
     """Guarantee no subprocess ever spawns for sound or TTS; record instead.
 
-    Returns an AudioLog so tests can assert on spoken lines / chimes.
+    Yields an AudioLog so tests can assert on spoken lines / chimes.
     """
     log = AudioLog()
 
@@ -160,27 +199,46 @@ def no_audio(monkeypatch):
     monkeypatch.setattr(tts, "subprocess", subprocess_stub)
     monkeypatch.setattr(audio, "subprocess", subprocess_stub)
 
-    # Record speech at the funnel point. say()/say_sync() still set the
-    # caption (so UI caption rendering stays testable) and then call
-    # _start_say via module-global lookup — which now just records.
-    monkeypatch.setattr(tts, "_start_say", lambda text: log.spoken.append(text))
-    # No procs are ever registered, so terminate_say()/say_sync() are no-ops.
+    # A fresh session for the voice: nothing running, nothing failed yet.
+    monkeypatch.setattr(tts, "_say_procs", [])
+    monkeypatch.setattr(tts, "_render_procs", [])
+    monkeypatch.setattr(tts, "_rendering", {})
+    monkeypatch.setattr(tts, "_failed", {})
+    monkeypatch.setattr(tts, "_status", None)
+    monkeypatch.setattr(audio, "_quiet_at", 0.0)
+
+    # Record speech at the funnel point. say() still sets the
+    # caption (so UI caption rendering stays testable) and then call _submit
+    # via module-global lookup — which now just records, so the queue stays
+    # empty, no thread starts, and terminate_say() is a no-op.
+    monkeypatch.setattr(tts, "_submit", lambda text, *_how: log.spoken.append(text))
+    # Screens see a working voice, not the "nothing installed" of the stubs.
+    _patch_importers(
+        monkeypatch, tts, "voice_status", lambda: tts.VoiceStatus("piper", False, ""),
+    )
 
     # Record chimes; skip tone generation entirely. play_sound and the tone
-    # functions were imported by name into player.py / screens.py, so patch
-    # those references as well as the source module.
+    # functions are imported by name into the screens, so patch those
+    # references as well as the source module's player.
     def _record_sound(sound_data: bytes) -> None:
         log.sounds.append(sound_data)
 
     monkeypatch.setattr(audio, "play_sound", _record_sound)
-    monkeypatch.setattr(player_mod, "play_sound", _record_sound)
-    monkeypatch.setattr(screens, "play_sound", _record_sound)
-    monkeypatch.setattr(player_mod, "sound_set_complete", lambda: b"set_complete")
-    monkeypatch.setattr(player_mod, "sound_group_complete", lambda: b"group_complete")
-    monkeypatch.setattr(screens, "sound_rest_done", lambda: b"rest_done")
-    monkeypatch.setattr(screens, "sound_rest_warning", lambda: b"rest_warning")
+    _patch_importers(monkeypatch, audio, "play_sound", _record_sound)
+    for name in SOUND_NAMES:
+        marker = name.removeprefix("sound_").encode()
+        _patch_importers(monkeypatch, audio, name, lambda marker=marker: marker)
+    # Fake players never exit, so nothing may wait for them.
+    monkeypatch.setattr(audio, "_reap_when_done", lambda _proc: None)
 
-    return log
+    yield log
+
+    tts.terminate_say()
+    tts._ahead.clear()
+    for thread in threading.enumerate():
+        if thread.name in AUDIO_THREADS:
+            thread.join(timeout=2.0)
+            assert not thread.is_alive(), f"the test left a {thread.name} thread running"
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +289,69 @@ class ScriptedKeys:
                 f"{self.max_reads} reads — missing a key in the script?"
             )
         return self.queue.pop(0) if self.queue else ""
+
+
+# Closes the finish screen, which does not listen to Enter at first.
+LEAVE = [*[""] * 5, "enter"]
+
+
+# ---------------------------------------------------------------------------
+# One screen at a time
+# ---------------------------------------------------------------------------
+
+class ScreenHarness:
+    """Drives one screen function through a list of steps: a key, a number of
+    seconds that pass until the next frame, or a function to call (to look
+    around). Time moves only where the steps say so."""
+
+    def __init__(self, width: int = 80, height: int = 24) -> None:
+        self.clock = FakeClock()
+        self.console = Console(
+            file=StringIO(), force_terminal=True, width=width, height=height,
+        )
+        self.live = Live(console=self.console, auto_refresh=False)
+        self.sounds: list[tuple[str, float]] = []  # name, seconds since the screen opened
+        self.steps: list = []
+        self._opened = self.clock.now()
+
+    def heard(self, marker: bytes) -> None:
+        self.sounds.append((marker.decode(), round(self.clock.now() - self._opened, 3)))
+
+    def _read_key(self) -> str:
+        assert self.steps, f"the screen is still open after the last step:\n{self.text}"
+        step = self.steps.pop(0)
+        if isinstance(step, str):
+            return step
+        if callable(step):
+            step()
+        else:
+            self.clock.advance(step)
+        return ""
+
+    def run(self, screen, *args, steps, **options):
+        self.steps, self._opened = list(steps), self.clock.now()
+        result = screen(
+            self.live, *args, now=self.clock.now, read_key=self._read_key,
+            sleep=lambda _secs: None, **options,
+        )
+        assert not self.steps, f"the screen closed early, before {self.steps}"
+        return result
+
+    @property
+    def text(self) -> str:
+        """What is on the screen now."""
+        with self.console.capture() as capture:
+            self.console.print(self.live.get_renderable())
+        return Text.from_ansi(capture.get()).plain
+
+
+@pytest.fixture
+def screen(monkeypatch):
+    harness = ScreenHarness()
+    for module in (screens, watch):
+        monkeypatch.setattr(module, "play_sound", harness.heard)
+    monkeypatch.setattr(finish, "_on_a_thread", None)  # tests pass their own `spawn`
+    return harness
 
 
 # ---------------------------------------------------------------------------
@@ -420,3 +541,14 @@ def fixture_cassette():
         data = json.loads((FIXTURES_DIR / f"{name}.json").read_text())
         return data if raw else load_cassette_from_dict(data)
     return _load
+
+
+@pytest.fixture
+def fatal_signals():
+    """For tests that send one: afterwards the process would ignore the rest.
+    A shell's background job starts with SIGQUIT ignored, so set the default."""
+    signals = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+    before = {signum: signal.signal(signum, signal.SIG_DFL) for signum in signals}
+    yield
+    for signum, handler in before.items():
+        signal.signal(signum, handler)

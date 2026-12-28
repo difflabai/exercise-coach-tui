@@ -20,6 +20,8 @@ import json
 import math
 import os
 import re
+import shutil
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -119,6 +121,39 @@ def dumps_toml(data: dict) -> str:
 # Load / merge-on-save
 # ---------------------------------------------------------------------------
 
+def atomic_write_text(path: Path, text: str) -> None:
+    """`atomic_write_bytes` for UTF-8 text."""
+    atomic_write_bytes(path, text.encode())
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Replace `path` in one step, so a crash mid-write keeps the old contents.
+
+    Like a plain write, this follows symlinks (dotfile managers link
+    config.toml) and refuses a read-only file; a bare os.replace would
+    overwrite both. A new file is readable by its owner only."""
+    target = Path(os.path.realpath(path))
+    exists = target.exists()
+    if exists and not os.access(target, os.W_OK):
+        raise PermissionError(f"{target} is read-only")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if exists:
+            shutil.copymode(target, tmp)
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _read_config() -> dict:
+    with open(config_file(), "rb") as f:
+        return tomllib.load(f)
+
+
 def load_data() -> dict:
     """Read config.toml as a dict. Missing/corrupt files -> {}.
 
@@ -127,8 +162,7 @@ def load_data() -> dict:
     through a multibyte pace name) — either way the file is corrupt and the
     next save_data replaces it; a broken config must never brick startup."""
     try:
-        with open(config_file(), "rb") as f:
-            return tomllib.load(f)
+        return _read_config()
     except (OSError, ValueError):
         return {}
 
@@ -136,16 +170,30 @@ def load_data() -> dict:
 def save_data(updates: dict) -> None:
     """Merge `updates` into config.toml, replacing a corrupt file.
 
-    Read-modify-write so unknown keys survive every save.
+    Read-modify-write so unknown keys survive every save. A corrupt file is
+    copied to config.toml.bad first: one typo in a hand-edited config must
+    not cost the rest of it at the next volume key press.
     Best-effort: failure must never interrupt a workout."""
     try:
         path = config_file()
-        data = load_data()
+        try:
+            data = _read_config()
+        except FileNotFoundError:
+            data = {}
+        except ValueError:
+            shutil.copy(path, path.with_name(path.name + ".bad"))
+            data = {}
         data.update(updates)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(dumps_toml(data), encoding="utf-8")
+        atomic_write_text(path, dumps_toml(data))
     except (OSError, TypeError, ValueError):
         pass
+
+
+def get_flag(name: str, default: bool) -> bool:
+    """A top-level true/false key from config.toml; `default` when it is
+    missing or not a boolean."""
+    value = load_data().get(name)
+    return value if isinstance(value, bool) else default
 
 
 def _strip_nones(value):
@@ -174,8 +222,7 @@ def migrate_legacy_settings() -> None:
         data = json.loads(legacy.read_text())
         if not isinstance(data, dict):
             return
-        cfg.parent.mkdir(parents=True, exist_ok=True)
-        cfg.write_text(dumps_toml(_strip_nones(data)), encoding="utf-8")
+        atomic_write_text(cfg, dumps_toml(_strip_nones(data)))
     except (OSError, TypeError, ValueError):
         pass
 
@@ -213,24 +260,36 @@ def rest_default() -> int:
 # Newest-last insertion order; update_paces evicts from the front past the cap.
 MAX_PACES = 200
 
+# A set recorded faster than this was tapped through after the work was done;
+# one slower than this was left open. Neither says how long the set takes.
+PACE_MIN = 5
+PACE_MAX = 300
+
 paces: dict[str, int] = {}
 
 
-def _read_paces() -> dict[str, int]:
-    """The persisted paces map, insertion order kept, invalid entries dropped."""
-    value = load_data().get("paces")
-    if not isinstance(value, dict):
+def sane_pace(secs) -> int | None:
+    """`secs` as a whole-second pace, or None when it cannot be one.
+
+    Out-of-range values are dropped, not clamped: a clamped guess would look
+    like something learned. Accepts any type, since TOML happily yields
+    strings, booleans, inf and nan here."""
+    if isinstance(secs, bool) or not isinstance(secs, (int, float)) or not math.isfinite(secs):
+        return None
+    whole = int(secs)
+    return whole if PACE_MIN <= whole <= PACE_MAX else None
+
+
+def _sane_paces(raw) -> dict[str, int]:
+    """The usable entries of a name -> seconds map, insertion order kept."""
+    if not isinstance(raw, dict):
         return {}
-    # Filter on the *stored* value: TOML happily yields inf/nan (int() would
-    # raise) and floats in (0, 1) (int() would store a 0 pace), so require a
-    # finite value whose int() is still positive — the same int(secs) > 0
-    # contract update_paces enforces.
-    return {
-        name: int(secs) for name, secs in value.items()
-        if isinstance(name, str)
-        and isinstance(secs, (int, float)) and not isinstance(secs, bool)
-        and math.isfinite(secs) and int(secs) > 0
-    }
+    checked = {name: sane_pace(secs) for name, secs in raw.items()}
+    return {name: secs for name, secs in checked.items() if secs is not None}
+
+
+def _read_paces() -> dict[str, int]:
+    return _sane_paces(load_data().get("paces"))
 
 
 def load_paces() -> None:
@@ -243,14 +302,13 @@ def update_paces(updates: dict[str, int]) -> None:
     """Merge this session's per-exercise paces into config.toml.
 
     Updated names are re-inserted newest-last so the MAX_PACES eviction drops
-    the longest-untouched exercises, never the ones just performed."""
+    the longest-untouched exercises, never the ones just performed. An
+    update that is no usable pace leaves the one learned earlier in place."""
     global paces
     merged = _read_paces()
-    for name, secs in updates.items():
-        if int(secs) <= 0:  # a sub-half-second median is noise, not a pace
-            continue
+    for name, secs in _sane_paces(updates).items():
         merged.pop(name, None)
-        merged[name] = int(secs)
+        merged[name] = secs
     if len(merged) > MAX_PACES:
         merged = dict(list(merged.items())[-MAX_PACES:])
     paces = merged
@@ -267,9 +325,7 @@ buddy_enabled: bool = True
 def load_buddy_enabled() -> None:
     """Load the persisted buddy flag. Missing/invalid keeps the current value."""
     global buddy_enabled
-    value = load_data().get("buddy")
-    if isinstance(value, bool):
-        buddy_enabled = value
+    buddy_enabled = get_flag("buddy", buddy_enabled)
 
 
 def set_buddy_enabled(enabled: bool) -> None:

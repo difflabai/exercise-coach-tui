@@ -1,15 +1,19 @@
 """State persistence and log output."""
 
+import hashlib
 import json
 import math
 import os
 import shutil
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from .cassette import all_groups, cassette_content_hash, rounds_completed
-from .models import Cassette, ExerciseData, Group
+from .history import MAX_WALL_SECONDS
+from .models import Cassette, ExerciseData, Group, Reps, SetData
+from .settings import atomic_write_bytes, atomic_write_text
 
 
 def _data_dir() -> Path:
@@ -51,18 +55,41 @@ def migrate_legacy_files() -> None:
 # State persistence
 # ---------------------------------------------------------------------------
 
+def _played_source(cassette: Cassette, cassette_path: str | None) -> tuple[str, str, str]:
+    """(path, file hash, source text) to store for a later resume.
+
+    The file is only referenced while it still holds the workout being
+    played. Once it is deleted, or replaced by a newer download of the same
+    name, resuming from it would put this progress on another workout."""
+    played = cassette._source
+    if not cassette_path:
+        return "", "", played
+    try:
+        text = Path(cassette_path).read_text()
+        if played in ("", text):
+            path = str(Path(cassette_path).resolve())
+            return path, cassette_content_hash(cassette_path), text
+    except (OSError, ValueError):
+        pass
+    played_bytes = played.encode("utf-8", "surrogatepass")
+    return "", hashlib.sha256(played_bytes).hexdigest() if played else "", played
+
+
 def save_state(
     cassette: Cassette,
     position: dict,
     cassette_path: str | None = None,
     *,
     session_elapsed: float = 0.0,
+    active_elapsed: float | None = None,
+    timestamp: float | None = None,
 ) -> None:
     """Save current playback state.
 
-    `session_elapsed` is the active seconds already worked this session —
-    the CLI's Ctrl-C/Ctrl-Z handlers pass it so a resumed session's history
-    record can cover the whole workout, not just the final segment."""
+    `session_elapsed` is how long the session has been running, suspensions
+    left out, and `active_elapsed` how much of that was training. A resumed
+    session starts from both, so that its history record covers the whole
+    workout and not just the final segment. `timestamp` is now by default."""
     groups_state = []
     for pi, phase in enumerate(cassette.phases):
         for gi, group in enumerate(phase.groups):
@@ -83,36 +110,75 @@ def save_state(
                 "sets": sets_data,
             })
 
-    # Save cassette source so state is self-contained for resume
-    cassette_source = ""
-    if cassette_path:
-        p = Path(cassette_path)
-        if p.exists():
-            cassette_source = p.read_text()
-    if not cassette_source:
-        cassette_source = cassette._source
-
+    stored_path, file_hash, source = _played_source(cassette, cassette_path)
     data = {
-        "timestamp": time.time(),
-        "cassette_hash": cassette_content_hash(cassette_path) if cassette_path else "",
-        "cassette_path": str(Path(cassette_path).resolve()) if cassette_path else "",
-        "cassette_source": cassette_source,
+        "timestamp": timestamp or time.time(),
+        "cassette_hash": file_hash,
+        "cassette_path": stored_path,
+        "cassette_source": source,
         "position": position,
         "groups_state": groups_state,
         "session_elapsed": round(session_elapsed, 1),
     }
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(data, indent=2))
+    if active_elapsed is not None:
+        data["active_elapsed"] = round(active_elapsed, 1)
+    atomic_write_text(STATE_FILE, json.dumps(data, indent=2))
 
 
-def load_state_data() -> dict | None:
-    """Load raw state dict from file."""
-    if not STATE_FILE.exists():
-        return None
+def _typed(value, kind, default):
+    return value if isinstance(value, kind) else default
+
+
+def _number(value, default):
+    """A finite JSON number, else `default` (bool is an int subclass)."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return value
+    return default
+
+
+def _clean_set(raw) -> dict:
+    raw = _typed(raw, dict, {})
+    actual = raw.get("actual_reps")
+    if isinstance(actual, str) and actual and raw.get("failure") is False:
+        actual = Reps(actual)  # older versions copied a target such as "8-10" or "AMRAP"
+    actual = _number(actual, None)
+    return {
+        "actual_reps": None if actual is None else max(0, int(actual)),
+        "failure": raw.get("failure") is True,
+    }
+
+
+def _clean_state(data: dict) -> dict:
+    """The state with every malformed part replaced by its empty value, so a
+    damaged file costs only the damaged part. Unknown keys are kept."""
+    groups = [
+        {
+            **gs,
+            "skipped": gs.get("skipped") is True,
+            "sets": [
+                [_clean_set(s) for s in _typed(ex_sets, list, [])]
+                for ex_sets in _typed(gs.get("sets"), list, [])
+            ],
+        }
+        for gs in _typed(data.get("groups_state"), list, [])
+        if isinstance(gs, dict) and "phase_idx" in gs and "group_idx" in gs
+    ]
+    cleaned = {**data, "groups_state": groups, "timestamp": _number(data.get("timestamp"), 0)}
+    for key in ("cassette_hash", "cassette_path", "cassette_source"):
+        cleaned[key] = _typed(data.get(key), str, "")
+    if not isinstance(data.get("position"), dict):
+        cleaned.pop("position", None)  # apply_state supplies the default
+    return cleaned
+
+
+def load_state_data(path: Path | None = None) -> dict | None:
+    """The saved state, or None when there is none or it is not readable.
+    `path` is one of unsaved_files() instead of the current one."""
     try:
-        return json.loads(STATE_FILE.read_text())
-    except (json.JSONDecodeError, KeyError, TypeError):
+        data = json.loads((path or STATE_FILE).read_text())
+    except (OSError, ValueError, RecursionError):
         return None
+    return _clean_state(data) if isinstance(data, dict) else None
 
 
 def apply_state(cassette: Cassette, state: dict) -> dict:
@@ -139,17 +205,20 @@ def apply_state(cassette: Cassette, state: dict) -> dict:
 
 
 def saved_session_elapsed(state: dict | None) -> float:
-    """The active-work seconds recorded in a saved state; 0.0 when absent or
-    invalid (older state files, hand-edits)."""
-    value = (state or {}).get("session_elapsed", 0)
-    if (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value > 0
-    ):
-        return float(value)
-    return 0.0
+    """The running time recorded in a saved state; 0.0 when absent or invalid
+    (older state files, hand-edits)."""
+    return float(max(0, _number((state or {}).get("session_elapsed"), 0)))
+
+
+def saved_active_elapsed(state: dict | None) -> float:
+    """The training seconds recorded in a saved state. A file from before they
+    were kept only has the running time, which counts unless the session was
+    evidently left open."""
+    active = _number((state or {}).get("active_elapsed"), None)
+    if active is None:
+        running = saved_session_elapsed(state)
+        active = running if running <= MAX_WALL_SECONDS else 0
+    return float(max(0, active))
 
 
 def clear_state() -> None:
@@ -157,34 +226,64 @@ def clear_state() -> None:
         STATE_FILE.unlink()
 
 
+def set_aside_state() -> None:
+    """Make room for the next workout: this one is finished, but could not be
+    saved yet. Moving a file works on a full disk, too."""
+    try:
+        STATE_FILE.replace(DATA_DIR / f".unsaved_{time.time_ns()}.json")
+    except OSError:
+        pass
+
+
+def unsaved_files() -> list[Path]:
+    """What set_aside_state has put aside, oldest first."""
+    return sorted(DATA_DIR.glob(".unsaved_*.json"))
+
+
 # ---------------------------------------------------------------------------
 # Log output
 # ---------------------------------------------------------------------------
 
+def _set_notes(ex: ExerciseData) -> str:
+    """What the sets x target part cannot say: every failed set, then every
+    set that went past its target. "" when there is nothing to add.
+
+    The first failure keeps the wording of docs/cassette-spec.md; the rest
+    follow it as "N on set K", so one failure reads exactly as it always did.
+    Timed holds carry their "s", rep counts stay bare."""
+    unit = "s" if ex.timed else ""
+
+    def listed(verb: str, sets: list[tuple[int, SetData]]) -> list[str]:
+        text = ", ".join(f"{s.actual_reps or 0}{unit} on set {n}" for n, s in sets)
+        return [f"{verb} {text}"] if text else []
+
+    numbered = list(enumerate(ex.sets, 1))
+    failed = [(n, s) for n, s in numbered if s.failure]
+    beaten = [
+        (n, s) for n, s in numbered
+        if not s.failure and s.actual_reps is not None and s.actual_reps > s.reps
+    ]
+    notes = listed("failed at", failed) + listed("hit", beaten)
+    return f" - {', '.join(notes)}" if notes else ""
+
+
 def format_exercise_log(ex: ExerciseData, group: Group) -> str:
-    reps_str = f"{ex.sets[0].reps}s" if ex.timed else str(ex.sets[0].reps)
+    target = ex.sets[0].reps if ex.sets else 0
+    reps_str = f"{target}s" if ex.timed else str(target)
     load_str = f" | {ex.load}" if ex.load else ""
 
     if group.skipped:
         return f"{ex.name:<25} (skipped){load_str}"
 
-    failures = [(i, s) for i, s in enumerate(ex.sets) if s.failure]
-    completed_count = sum(1 for s in ex.sets if s.actual_reps is not None)
-
-    if failures:
-        fail_idx, fail_set = failures[0]
-        fail_reps = fail_set.actual_reps or 0
-        # Timed holds failed at N *seconds*; the rep variant stays bare.
-        fail_label = f"{fail_reps}s" if ex.timed else str(fail_reps)
-        return (
-            f"{ex.name:<25} {group.rounds}[{fail_idx}]×{reps_str}"
-            f" - failed at {fail_label} on set {fail_idx + 1}{load_str}"
-        )
-
-    if completed_count >= group.rounds:
-        return f"{ex.name:<25} {group.rounds}×{reps_str}{load_str}"
-
-    return f"{ex.name:<25} {group.rounds}[{completed_count}]×{reps_str}{load_str}"
+    first_failure = next((i for i, s in enumerate(ex.sets) if s.failure), None)
+    completed = sum(1 for s in ex.sets if s.actual_reps is not None)
+    if first_failure is not None:
+        sets_str = f"{group.rounds}[{first_failure}]"
+    elif completed >= group.rounds:
+        sets_str = str(group.rounds)
+    else:
+        sets_str = f"{group.rounds}[{completed}]"
+    return f"{ex.name:<25} {sets_str}×{reps_str}{_set_notes(ex)}{load_str}"
 
 
 def render_log(cassette: Cassette) -> str:
@@ -202,8 +301,7 @@ def print_log(cassette: Cassette) -> None:
     print("\n" + render_log(cassette) + "\n")
 
 
-def _log_header(cassette: Cassette, marker: str = "") -> str:
-    from datetime import datetime
+def _log_header(cassette: Cassette, marker: str = "", at: datetime | None = None) -> str:
     title = cassette.meta.get("title", "Workout")
     program = cassette.meta.get("program", "")
     header = f"--- {title}"
@@ -211,19 +309,61 @@ def _log_header(cassette: Cassette, marker: str = "") -> str:
         header += f" ({program})"
     if marker:
         header += f" {marker}"
-    header += f" | {datetime.now().strftime('%Y-%m-%d %H:%M')} ---"
+    header += f" | {(at or datetime.now()).strftime('%Y-%m-%d %H:%M')} ---"
     return header
 
 
 def _append_log(entry: str) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with open(LOG_FILE, "a") as f:
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
         f.write(entry)
 
 
-def save_log(cassette: Cassette) -> None:
-    """Append a timestamped workout log entry to the log file."""
-    _append_log(_log_header(cassette) + "\n" + render_log(cassette) + "\n\n")
+def _log_entry(header: str, cassette: Cassette) -> str:
+    return f"{header}\n{render_log(cassette)}\n\n"
+
+
+def log_entry(cassette: Cassette, at: datetime | None = None) -> str:
+    """The log entry of a workout that ended `at`, by default now."""
+    return _log_entry(_log_header(cassette, at=at), cassette)
+
+
+def save_log(cassette: Cassette, at: datetime | None = None) -> str:
+    """Append a timestamped workout log entry to the log file and return it."""
+    entry = log_entry(cassette, at)
+    _append_log(entry)
+    return entry
+
+
+def logged_entry(cassette: Cassette, at: datetime) -> str:
+    """The log entry of a workout that ended `at`, as it stands in the file:
+    it may be from before a correction. If there is none, what it would be."""
+    header = f"{_log_header(cassette, at=at)}\n"
+    try:
+        log = LOG_FILE.read_bytes().decode("utf-8", "surrogateescape")
+    except OSError:
+        log = ""
+    _, found, below = log.rpartition(header)
+    lines, end, _ = below.partition("\n\n")
+    return header + lines + end if found else log_entry(cassette, at)
+
+
+def replace_log(entry: str, cassette: Cassette) -> str:
+    """Rewrite `entry`, from save_log or logged_entry, after the workout was
+    corrected. It keeps its place and its time. Returns the new entry. One that
+    is no longer in the file is appended: the correction must not get lost."""
+    corrected = _log_entry(entry.partition("\n")[0], cassette)
+    try:
+        before, found, after = LOG_FILE.read_bytes().rpartition(
+            entry.encode("utf-8", "surrogateescape"),
+        )
+    except FileNotFoundError:
+        found = b""
+    if found:
+        atomic_write_bytes(LOG_FILE, before + corrected.encode() + after)
+    else:
+        _append_log(corrected)
+    return corrected
 
 
 def render_partial_log(cassette: Cassette, phase_idx: int, group_idx: int) -> str:

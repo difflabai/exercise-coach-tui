@@ -1,6 +1,22 @@
 """Cassette data model."""
 
+import re
 from dataclasses import dataclass, field
+
+
+class Reps(int):
+    """A target that is not a plain number, such as "8-10" or "AMRAP". It reads
+    as it was written and counts as the first number in it, else as 0."""
+    text: str
+
+    def __new__(cls, text: object) -> "Reps":
+        number = re.search(r"\d{1,6}", str(text), re.ASCII)
+        self = super().__new__(cls, number[0] if number else 0)
+        self.text = str(text)
+        return self
+
+    def __str__(self) -> str:
+        return self.text
 
 
 @dataclass

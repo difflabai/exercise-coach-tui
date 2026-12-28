@@ -3,9 +3,11 @@
 import hashlib
 import json
 
+import pytest
+
 from exercise_coach import state
-from exercise_coach.cassette import all_groups, load_cassette_from_dict
-from exercise_coach.models import ExerciseData, Group, SetData
+from exercise_coach.cassette import all_groups, load_cassette_from_dict, parse_exercise
+from exercise_coach.models import ExerciseData, Group, Reps, SetData
 
 
 def _progress_snapshot(cassette):
@@ -156,6 +158,113 @@ class TestStateRoundTrip:
         assert [s.actual_reps for s in warmup.sets] == [20, 20]
 
 
+def _save_from_file(tmp_path, raw):
+    """A session started from a file, as the CLI does it."""
+    file = tmp_path / "day.json"
+    file.write_text(json.dumps(raw))
+    cassette = load_cassette_from_dict(raw)
+    cassette._source = file.read_text()
+    return file, cassette
+
+
+class TestStateFileSafety:
+    def test_interrupted_save_keeps_the_previous_state(self, fixture_cassette, monkeypatch):
+        cassette = fixture_cassette("straight")
+        state.save_state(cassette, {"phase_idx": 0})
+        before = state.STATE_FILE.read_text()
+
+        def interrupted(*_args):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr("os.replace", interrupted)
+        _mark_progress(cassette)
+        with pytest.raises(KeyboardInterrupt):
+            state.save_state(cassette, {"phase_idx": 1})
+        assert state.STATE_FILE.read_text() == before
+        assert [p.name for p in state.DATA_DIR.iterdir()] == [state.STATE_FILE.name]
+
+    def test_workout_file_deleted_mid_session(self, fixture_cassette, tmp_path):
+        file, cassette = _save_from_file(tmp_path, fixture_cassette("straight", raw=True))
+        source = file.read_text()
+        file.unlink()
+
+        state.save_state(cassette, {"phase_idx": 0}, str(file))
+
+        saved = state.load_state_data()
+        assert (saved["cassette_path"], saved["cassette_source"]) == ("", source)
+
+    def test_workout_file_replaced_mid_session(self, fixture_cassette, tmp_path):
+        """A newer download under the same name must not become the workout
+        this progress is resumed on, nor match its hash."""
+        file, cassette = _save_from_file(tmp_path, fixture_cassette("straight", raw=True))
+        source = file.read_text()
+        file.write_text(json.dumps(fixture_cassette("superset", raw=True)))
+
+        state.save_state(cassette, {"phase_idx": 0}, str(file))
+
+        saved = state.load_state_data()
+        assert (saved["cassette_path"], saved["cassette_source"]) == ("", source)
+        assert saved["cassette_hash"] == hashlib.sha256(source.encode()).hexdigest()
+
+    @pytest.mark.parametrize("content", [
+        b"", b"null", b"[1, 2]", b'"text"', b'{"cut": "off', b'{"a": "\xc3', b"[" * 100_000,
+    ])
+    def test_unreadable_state_is_no_state(self, content):
+        state.DATA_DIR.mkdir(parents=True)
+        state.STATE_FILE.write_bytes(content)
+        assert state.load_state_data() is None
+
+    def test_damaged_parts_cost_only_themselves(self, fixture_cassette):
+        state.DATA_DIR.mkdir(parents=True)
+        state.STATE_FILE.write_text(json.dumps({
+            "timestamp": "today", "cassette_path": None, "cassette_source": 5,
+            "position": [1], "session_elapsed": "long", "from_the_future": {"kept": True},
+            "groups_state": [
+                "junk",
+                {"group_idx": 0},
+                {"phase_idx": 1, "group_idx": 0, "sets": [
+                    [{"actual_reps": 10}, {"actual_reps": "six", "failure": "yes"}, None],
+                    "junk",
+                ]},
+                {"phase_idx": 1, "group_idx": 1, "skipped": True, "sets": None},
+            ],
+        }))
+        loaded = state.load_state_data()
+        assert (loaded["timestamp"], loaded["cassette_path"], loaded["cassette_source"]) == (0, "", "")
+        assert loaded["from_the_future"] == {"kept": True}
+
+        cassette = fixture_cassette("straight")
+        assert state.apply_state(cassette, loaded) == {
+            "phase_idx": 0, "group_idx": 0, "round_idx": 0,
+        }
+        squat, pushup = cassette.phases[1].groups[:2]
+        assert [(s.actual_reps, s.failure) for s in squat.exercises[0].sets] == [
+            (10, False), (None, False), (None, False),
+        ]
+        assert pushup.skipped is True
+
+    def test_sets_from_an_older_version_stay_done(self, fixture_cassette):
+        """It copied targets such as "8-10" as they were."""
+        cassette = fixture_cassette("straight")
+        state.save_state(cassette, {"phase_idx": 1})
+        old = json.loads(state.STATE_FILE.read_text())
+        for reps, actual in zip(old["groups_state"][1]["sets"][0], ("8-10", "AMRAP"), strict=False):
+            reps["actual_reps"] = actual
+        state.STATE_FILE.write_text(json.dumps(old))
+        state.apply_state(cassette, state.load_state_data())
+        first, second, third = cassette.phases[1].groups[0].exercises[0].sets
+        assert (first.actual_reps, third.actual_reps) == (int(Reps("8-10")), None)
+        assert second.actual_reps == int(Reps("AMRAP"))
+
+    def test_reps_beyond_the_target_survive_a_resume(self, fixture_cassette):
+        cassette = fixture_cassette("straight")
+        cassette.phases[1].groups[0].exercises[0].sets[0].actual_reps = 14
+        state.save_state(cassette, {"phase_idx": 1})
+        fresh = fixture_cassette("straight")
+        state.apply_state(fresh, state.load_state_data())
+        assert fresh.phases[1].groups[0].exercises[0].sets[0].actual_reps == 14
+
+
 class TestClearState:
     def test_clear_state_removes_file(self, fixture_cassette):
         state.save_state(fixture_cassette("straight"), {"phase_idx": 0})
@@ -166,6 +275,21 @@ class TestClearState:
     def test_clear_state_noop_when_no_file(self):
         state.clear_state()  # must not raise
         assert not state.STATE_FILE.exists()
+
+
+class TestSettingAside:
+    def test_makes_room_and_loses_nothing(self, fixture_cassette):
+        for title in ("First", "Second"):
+            cassette = fixture_cassette("straight")
+            state.save_state(cassette, {"phase_idx": 0, "title": title})
+            state.set_aside_state()
+            assert not state.STATE_FILE.exists()
+        loaded = [state.load_state_data(file) for file in state.unsaved_files()]
+        assert [data["position"]["title"] for data in loaded] == ["First", "Second"]
+
+    def test_with_nothing_there_nothing_happens(self):
+        state.set_aside_state()
+        assert state.unsaved_files() == []
 
 
 # ---------------------------------------------------------------------------
@@ -302,6 +426,84 @@ class TestFormatExerciseLog:
         )
 
 
+def _logged(results, *, targets=None, timed=False, load="60kg", rounds=None):
+    """The log line for one exercise. A result is a rep count, None for a set
+    not done, or ("fail", reps)."""
+    targets = targets or [10] * len(results)
+    sets = [
+        SetData(reps=t, actual_reps=r[1], failure=True) if isinstance(r, tuple)
+        else SetData(reps=t, actual_reps=r)
+        for t, r in zip(targets, results, strict=True)
+    ]
+    ex = ExerciseData(name="Bench Press", load=load, timed=timed, sets=sets)
+    group = Group(type="straight", rounds=rounds or len(sets), rest=60, exercises=[ex])
+    return state.format_exercise_log(ex, group).removeprefix(f"{'Bench Press':<25} ")
+
+
+class TestLogSaysWhatWasLost:
+    """Further failed sets and beaten targets. Every line the format could
+    already express is pinned by TestFormatExerciseLog above."""
+
+    def test_every_failed_set_is_listed(self):
+        assert _logged([10, ("fail", 8), ("fail", 7), ("fail", 5)]) == (
+            "4[1]×10 - failed at 8 on set 2, 7 on set 3, 5 on set 4 | 60kg"
+        )
+
+    def test_failures_apart_from_each_other(self):
+        assert _logged([("fail", 9), 10, ("fail", None)], load="") == (
+            "3[0]×10 - failed at 9 on set 1, 0 on set 3"
+        )
+
+    def test_failed_holds_keep_their_unit(self):
+        assert _logged([("fail", 21), ("fail", 18)], targets=[30, 30], timed=True) == (
+            "2[0]×30s - failed at 21s on set 1, 18s on set 2 | 60kg"
+        )
+
+    def test_beaten_target(self):
+        assert _logged([10, 10, 13]) == "3×10 - hit 13 on set 3 | 60kg"
+
+    def test_several_beaten_targets_and_a_longer_hold(self):
+        assert _logged([11, 10, 12]) == "3×10 - hit 11 on set 1, 12 on set 3 | 60kg"
+        assert _logged([30, 41], targets=[30, 30], timed=True) == (
+            "2×30s - hit 41s on set 2 | 60kg"
+        )
+
+    def test_beaten_target_in_an_unfinished_group(self):
+        assert _logged([12, None, None]) == "3[1]×10 - hit 12 on set 1 | 60kg"
+
+    def test_failures_come_before_beaten_targets(self):
+        assert _logged([12, 10, ("fail", 7)]) == (
+            "3[2]×10 - failed at 7 on set 3, hit 12 on set 1 | 60kg"
+        )
+
+    def test_each_set_is_held_to_its_own_target(self):
+        assert _logged([10, 9, 8], targets=[10, 9, 8]) == "3×10 | 60kg"
+        assert _logged([8, 10, 12], targets=[8, 10, 12]) == "3×8 | 60kg"
+        assert _logged([10, 9, 11], targets=[10, 9, 8]) == "3×10 - hit 11 on set 3 | 60kg"
+
+    def test_a_reported_failure_past_the_target_stays_a_failure(self):
+        assert _logged([10, ("fail", 12)]) == "2[1]×10 - failed at 12 on set 2 | 60kg"
+
+    def test_skipped_line_is_unchanged(self):
+        ex = ExerciseData("Bench Press", "60kg", False, [SetData(10, 14), SetData(10, 3, True)])
+        group = Group(type="straight", rounds=2, rest=60, exercises=[ex], skipped=True)
+        assert state.format_exercise_log(ex, group) == f"{'Bench Press':<25} (skipped) | 60kg"
+
+    def test_extended_lines_still_parse_as_a_workout(self):
+        """The log can be pasted back in as text input; the notes must not
+        disturb the name, sets, reps or load."""
+        for results in ([10, ("fail", 8), ("fail", 7)], [10, 10, 13], [12, 10, ("fail", 7)]):
+            parsed = parse_exercise("Bench Press  " + _logged(results))
+            assert (parsed.name, parsed.total_sets, parsed.reps, parsed.weight) == (
+                "Bench Press", 3, 10, "60kg",
+            )
+
+    def test_exercise_without_sets_does_not_break_the_log(self):
+        ex = ExerciseData("Bench Press", "", False, [])
+        group = Group(type="straight", rounds=0, rest=60, exercises=[ex])
+        assert state.format_exercise_log(ex, group) == f"{'Bench Press':<25} 0×0"
+
+
 class TestRenderLog:
     def test_renders_context_then_every_exercise(self, fixture_cassette):
         cassette = fixture_cassette("straight")
@@ -353,3 +555,45 @@ class TestSaveLog:
         header = state.LOG_FILE.read_text().splitlines()[0]
         assert header.startswith("--- Workout | ")
         assert "(" not in header
+
+
+# ---------------------------------------------------------------------------
+# Corrections, and the training time
+# ---------------------------------------------------------------------------
+
+
+class TestReplaceLog:
+    @pytest.fixture
+    def cassette(self, straight_cassette):
+        c = load_cassette_from_dict(straight_cassette())
+        for _, _, group in all_groups(c):
+            for ex in group.exercises:
+                for s in ex.sets:
+                    s.actual_reps = s.reps
+        return c
+
+    def test_changes_only_its_own_entry(self, cassette):
+        """Also when the same workout stands in the log twice."""
+        first = state.save_log(cassette)
+        entry = state.save_log(cassette)
+        all_groups(cassette)[0][2].exercises[0].sets[0].actual_reps = 99
+        corrected = state.replace_log(entry, cassette)
+        text = state.LOG_FILE.read_text(encoding="utf-8")
+        assert "hit 99 on set 1" in corrected
+        assert corrected.split("\n")[0] == entry.split("\n")[0]
+        assert text == first + corrected
+
+    def test_appends_when_the_log_was_cleared(self, cassette):
+        entry = state.save_log(cassette)
+        state.LOG_FILE.unlink()
+        assert state.replace_log(entry, cassette) == state.LOG_FILE.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("saved", "seconds"), [
+    (None, 0), ({}, 0), ({"active_elapsed": 400, "session_elapsed": 900}, 400),
+    ({"session_elapsed": 900}, 900),          # from before the training time was kept
+    ({"session_elapsed": 9 * 3600}, 0),       # ... and left open overnight
+    ({"active_elapsed": "?"}, 0), ({"active_elapsed": -5}, 0),
+])
+def test_saved_active_elapsed(saved, seconds):
+    assert state.saved_active_elapsed(saved) == seconds

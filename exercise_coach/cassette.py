@@ -6,8 +6,10 @@ kept for text-input backward compatibility.
 
 import hashlib
 import json
+import math
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,9 +21,11 @@ from .models import (
     ExerciseData,
     Group,
     Phase,
+    Reps,
     SetData,
     TimedCue,
 )
+from .widgets import flat
 
 # ---------------------------------------------------------------------------
 # Legacy data model (for text input backward compat)
@@ -51,7 +55,7 @@ class Exercise:
 
 
 def parse_exercise(line: str) -> Exercise | None:
-    line = line.strip()
+    line = flat(line).strip()
     if not line:
         return None
     parts = [p.strip() for p in line.split("|")]
@@ -91,6 +95,52 @@ def parse_workout(text: str) -> list[Exercise]:
 # get a one-line stderr warning and best-effort parsing — never a crash.
 KNOWN_VERSIONS = ("1.0", "1.1", "1.2")
 
+MAX_ROUNDS = 1000
+MAX_REPS = 100_000
+MAX_REST = 24 * 3600
+
+
+# Cassettes are written by hand and by models, so any field may hold anything.
+# What the player, the log and the terminal get is settled here, once.
+
+def _line(value: object) -> str | None:
+    """Text for one line; None when there is none."""
+    return flat(value) if value else None
+
+
+def _paragraphs(value: object) -> str | None:
+    return "\n".join(flat(line) for line in str(value).splitlines()) if value else None
+
+
+def _items(value: object) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _reps(value: object) -> int:
+    """A target that is a plain number, also in quotes, as an int; anything
+    else keeps its wording."""
+    if isinstance(value, str) and re.fullmatch(r"0|[1-9]\d{0,4}", value, re.ASCII):
+        return int(value)
+    plain = isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_REPS
+    return value if plain else Reps(flat(value))
+
+
+def rest_seconds(value: object) -> int | None:
+    """A rest that can be counted down, else None."""
+    return int(value) if _is_number(value) and 0 <= value <= MAX_REST else None
+
+
+def _cues(value: object) -> list[TimedCue]:
+    return [
+        TimedCue(at_seconds=c["at_seconds"], line=flat(c["line"]))
+        for c in _items(value)
+        if isinstance(c, dict) and _is_number(c.get("at_seconds")) and c.get("line")
+    ]
+
 
 def load_cassette(path: str) -> Cassette:
     """Load and validate a cassette JSON file."""
@@ -100,7 +150,8 @@ def load_cassette(path: str) -> Cassette:
 def load_cassette_from_dict(data: dict, rest_fallback: int = 75) -> Cassette:
     """Build a Cassette from a parsed JSON dict.
 
-    Unknown fields anywhere are silently ignored (forward compat).
+    Unknown fields anywhere are silently ignored (forward compat), and a value
+    of the wrong kind is read as well as it can be: it must not end a workout.
     `rest_fallback` applies only when neither the group nor meta.rest_default
     provides a rest (an out-of-spec but tolerated cassette) — the CLI passes
     the persisted rest_default here so the config's promise holds even then.
@@ -113,23 +164,28 @@ def load_cassette_from_dict(data: dict, rest_fallback: int = 75) -> Cassette:
             file=sys.stderr,
         )
 
-    rest_default = data.get("meta", {}).get("rest_default", rest_fallback)
+    meta = {k: flat(v) if isinstance(v, str) else v for k, v in data.get("meta", {}).items()}
+    rest_default = rest_seconds(meta.get("rest_default"))
+    if rest_default is None:
+        rest_default = rest_fallback
 
     phases = []
     for phase_data in data.get("phases", []):
         groups = []
         for g in phase_data.get("groups", []):
-            rest = g.get("rest")
+            rest = rest_seconds(g.get("rest"))
             if rest is None:
                 rest = rest_default
 
-            rounds = g.get("rounds", 1)
+            rounds = int(g.get("rounds", 1))
+            if rounds > MAX_ROUNDS:
+                raise ValueError(f"{rounds} rounds")
             exercises = []
             for ex in g.get("exercises", []):
-                sets = [SetData(reps=s["reps"]) for s in ex.get("sets", [])]
+                sets = [SetData(reps=_reps(s["reps"])) for s in ex.get("sets") or []]
                 # If sets not specified, generate from rounds
                 if not sets:
-                    default_reps = ex.get("reps", 0)
+                    default_reps = _reps(ex.get("reps", 0))
                     sets = [SetData(reps=default_reps) for _ in range(rounds)]
                 elif len(sets) < rounds:
                     # An explicit sets list shorter than the group's rounds
@@ -144,18 +200,15 @@ def load_cassette_from_dict(data: dict, rest_fallback: int = 75) -> Cassette:
                         SetData(reps=sets[-1].reps) for _ in range(rounds - len(sets))
                     )
                 exercises.append(ExerciseData(
-                    name=ex["name"], load=ex.get("load", ""),
-                    timed=ex.get("timed", False), sets=sets,
-                    tempo=ex.get("tempo"),
+                    name=flat(ex["name"]), load=_line(ex.get("load")) or "",
+                    timed=bool(ex.get("timed", False)), sets=sets,
+                    tempo=_line(ex.get("tempo")),
                     per_side=bool(ex.get("per_side", False)),
                 ))
 
             timed_cues = []
-            for r, round_cues in enumerate(g.get("voice_during_set", [])):
-                timed_cues.append([
-                    TimedCue(at_seconds=c["at_seconds"], line=c["line"])
-                    for c in round_cues
-                ])
+            for r, round_cues in enumerate(_items(g.get("voice_during_set"))):
+                timed_cues.append(_cues(round_cues))
                 # A cue at/past the hold's duration never fires (the hold
                 # loop ends first). Playback tolerates it; say so loudly.
                 hold = max(
@@ -172,34 +225,38 @@ def load_cassette_from_dict(data: dict, rest_fallback: int = 75) -> Cassette:
                             )
 
             groups.append(Group(
-                type=g.get("type", "straight"),
-                rounds=g.get("rounds", 1),
+                type=flat(g.get("type", "straight")),
+                rounds=rounds,
                 rest=rest,
                 exercises=exercises,
-                voice_intro=g.get("voice_intro"),
-                voice_round_complete=g.get("voice_round_complete", []),
-                voice_group_complete=g.get("voice_group_complete"),
+                voice_intro=_line(g.get("voice_intro")),
+                voice_round_complete=[
+                    _line(line) for line in _items(g.get("voice_round_complete"))
+                ],
+                voice_group_complete=_line(g.get("voice_group_complete")),
                 voice_during_set=timed_cues,
-                setup=g.get("setup"),
+                setup=_paragraphs(g.get("setup")),
             ))
         phases.append(Phase(
-            type=phase_data.get("type", "main"),
-            voice_intro=phase_data.get("voice_intro"),
+            type=flat(phase_data.get("type", "main")),
+            voice_intro=_line(phase_data.get("voice_intro")),
             groups=groups,
         ))
 
     ctx = [
-        ContextExercise(name=c["name"], note=c["note"], voice=c.get("voice"))
+        ContextExercise(
+            name=flat(c["name"]), note=_paragraphs(c["note"]) or "", voice=_line(c.get("voice")),
+        )
         for c in data.get("context_exercises", [])
     ]
 
     return Cassette(
         version=version,
-        meta=data.get("meta", {}),
+        meta=meta,
         phases=phases,
         context_exercises=ctx,
-        voice_session_intro=data.get("voice", {}).get("session_intro"),
-        voice_session_complete=data.get("voice", {}).get("session_complete"),
+        voice_session_intro=_line(data.get("voice", {}).get("session_intro")),
+        voice_session_complete=_line(data.get("voice", {}).get("session_complete")),
     )
 
 
@@ -267,30 +324,52 @@ def rounds_completed(group: Group) -> int:
     return group.rounds
 
 
+def group_done(group: Group) -> bool:
+    """A group is done when it was skipped or all its rounds are complete."""
+    if group.skipped or not group.exercises:
+        return True
+    return rounds_completed(group) >= group.rounds
+
+
+def workout_done(cassette: Cassette) -> bool:
+    """Is there nothing left to play?"""
+    return all(group_done(group) for _, _, group in all_groups(cassette))
+
+
 # ---------------------------------------------------------------------------
 # Input handling
 # ---------------------------------------------------------------------------
 
+def read_file(path: str) -> str:
+    """The text of a workout file. One that cannot be read ends the program."""
+    try:
+        return Path(path).read_text()
+    except OSError as e:
+        reason = e.strerror
+    except ValueError:
+        reason = "this is not a text file"
+    print(f"Cannot read {path}: {reason}", file=sys.stderr)
+    sys.exit(1)
+
+
 def read_input(file_path: str | None) -> str:
     if file_path:
-        return Path(file_path).read_text()
+        return read_file(file_path)
+    from .inbox import read_paste  # imports this module
     console = Console(stderr=True)
     console.print(
         "[bold cyan]Paste your workout below, then press Enter on an empty line:[/bold cyan]"
     )
-    lines = []
-    while True:
-        try:
-            line = input()
-        except EOFError:
-            break
-        except KeyboardInterrupt:
-            console.print("\nAborted.")
-            sys.exit(130)
-        if line.strip() == "" and lines:
-            break
-        lines.append(line)
-    return "\n".join(lines)
+    return ask(read_paste)
+
+
+def ask[T](read: Callable[[], T]) -> T:
+    """Run a prompt; Ctrl-C at it ends the program."""
+    try:
+        return read()
+    except KeyboardInterrupt:
+        Console(stderr=True).print("\nAborted.")
+        sys.exit(130)
 
 
 def parse_input(text: str, rest: int) -> tuple[Cassette, bool]:
@@ -299,6 +378,7 @@ def parse_input(text: str, rest: int) -> tuple[Cassette, bool]:
     `rest` is used for every text-input group, and as the last-resort
     fallback for JSON groups when neither the group nor meta.rest_default
     names one (so the persisted rest_default reaches such cassettes too)."""
+    text = text.removeprefix("\ufeff")  # some editors put a byte order mark first
     stripped = text.strip()
     if stripped.startswith("{"):
         try:
@@ -307,7 +387,9 @@ def parse_input(text: str, rest: int) -> tuple[Cassette, bool]:
                 c = load_cassette_from_dict(data, rest_fallback=rest)
                 c._source = text
                 return c, True
-        except (json.JSONDecodeError, KeyError, TypeError):
+        except (
+            AttributeError, IndexError, KeyError, OverflowError, RecursionError, TypeError, ValueError,
+        ):
             pass
     exercises = parse_workout(text)
     c = text_to_cassette(exercises, rest)

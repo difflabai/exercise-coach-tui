@@ -1,19 +1,19 @@
-"""Jump-menu model: pure, unit-testable menu state (recommendations §3).
+"""Jump and edit menu models: pure, unit-testable state (recommendations §3).
 
-`build_jump_rows`/`build_set_rows` compute the rows the menu shows,
+`build_jump_rows`/`build_set_rows` compute the rows the menus show,
 `JumpMenuState.handle_key` is the cursor/expansion/digit-entry/confirm state
-machine, and `render_jump_panel` turns the state into a Rich Panel. None of
-them touch the terminal or the clock — the interactive loop lives in
-screens.jump_menu_screen, and --only reuses the same rows via `match_only`.
+machine, `EditMenuState` its little sister that picks a recorded set, and the
+`render_*_panel` functions turn a state into a widgets.Menu. None of them
+touch the terminal or the clock — the interactive loops live in screens.py,
+and --only reuses the same rows via `match_only`.
 """
 
 from dataclasses import dataclass
 
-from rich.panel import Panel
-from rich.text import Text
-
 from .cassette import all_groups, rounds_completed
 from .models import Cassette, ExerciseData, Group
+from .ui import EDIT_KEYS, JUMP_KEYS
+from .widgets import LATE, REST, Menu, MenuRow
 
 
 @dataclass(frozen=True)
@@ -45,8 +45,13 @@ class SetRow:
     ex_idx: int
     round_idx: int
     label: str       # "set 2 · Bench Press ×8"
-    status: str      # "✓ 8" / "✗ 5 (failed)" / "" (pending)
+    status: str      # "✓ 8" / "▴ 11" / "✗ 5 (failed)" / "" (pending)
     completed: bool
+
+    @property
+    def place(self) -> tuple[int, int, int, int]:
+        """(phase, group, round, exercise)"""
+        return self.phase_idx, self.group_idx, self.round_idx, self.ex_idx
 
 
 def build_jump_rows(cassette: Cassette, cur_phase: int, cur_group: int) -> list[JumpRow]:
@@ -86,6 +91,8 @@ def build_set_rows(phase_idx: int, group_idx: int, group: Group) -> list[SetRow]
             unit = "s" if ex.timed else ""
             if s.failure:
                 status = f"✗ {s.actual_reps or 0}{unit} (failed)"
+            elif s.actual_reps is not None and s.actual_reps > s.reps:
+                status = f"▴ {s.actual_reps}{unit}"
             elif s.actual_reps is not None:
                 status = f"✓ {s.actual_reps}{unit}"
             else:
@@ -97,6 +104,14 @@ def build_set_rows(phase_idx: int, group_idx: int, group: Group) -> list[SetRow]
                 completed=s.actual_reps is not None,
             ))
     return rows
+
+
+def recorded_rows(cassette: Cassette) -> list[SetRow]:
+    """Every set with a result, in cassette order."""
+    return [
+        row for pi, gi, group in all_groups(cassette)
+        for row in build_set_rows(pi, gi, group) if row.completed
+    ]
 
 
 def match_only(rows: list[JumpRow], spec: str) -> list[JumpRow]:
@@ -130,7 +145,7 @@ class JumpMenuState:
         self.cassette = cassette
         self.rows = build_jump_rows(cassette, cur_phase, cur_group)
         self.expanded: int | None = None  # row index whose set rows are shown
-        self.digits = ""                  # typed row number (get_failure_reps pattern)
+        self.digits = ""                  # typed row number
         self.confirm: int | None = None   # row index awaiting the redo 'y'
         self.cursor = 0                   # index into items()
         for i, row in enumerate(self.rows):
@@ -226,47 +241,63 @@ class JumpMenuState:
             self.cursor = val
 
 
+class EditMenuState:
+    """Picks one recorded set. Sets without a result are not listed: the jump
+    menu plays those."""
+
+    def __init__(self, cassette: Cassette, start: tuple[int, int, int, int] | None = None) -> None:
+        self.rows = recorded_rows(cassette)
+        places = [row.place for row in self.rows]
+        self.cursor = places.index(start) if start in places else max(0, len(places) - 1)
+
+    def handle_key(self, key: str) -> tuple[str, SetRow | None] | None:
+        """("edit", row) or ("cancel", None) once a key settles it."""
+        if key in ("esc", "q"):
+            return ("cancel", None)
+        if key in ("up", "k"):
+            self.cursor = max(0, self.cursor - 1)
+        elif key in ("down", "j"):
+            self.cursor = max(0, min(len(self.rows) - 1, self.cursor + 1))
+        elif key == "enter" and self.rows:
+            return ("edit", self.rows[self.cursor])
+        return None
+
+
 # ---------------------------------------------------------------------------
-# Renderer (pure: state in, Panel out)
+# Renderers (pure: state in, Menu out)
 # ---------------------------------------------------------------------------
 
-_STATUS_STYLES = {"✓ done": "green", "skipped": "yellow", "→ current": "bold cyan"}
+_FINISHED = ("✓ done", "skipped")
 
 
-def render_jump_panel(state: JumpMenuState) -> Panel:
-    """Build the jump-menu overlay Panel from rows + cursor + expansion +
-    digit/confirm state. Text is assembled (not markup) so exercise names
-    can never be misparsed as Rich tags."""
-    body = Text()
-    for idx, (kind, val) in enumerate(state.items()):
-        if idx:
-            body.append("\n")
-        selected = idx == state.cursor
-        marker = "❯ " if selected else "  "
+def render_jump_panel(state: JumpMenuState) -> Menu:
+    """The jump menu: rows, cursor, expansion, and below them the typed digits
+    or the redo question."""
+    rows = []
+    for kind, val in state.items():
         if kind == "group":
             row = state.rows[val]
-            line = f"{marker}{val + 1:>2}. {row.label:<36} {row.status}"
-            style = "bold white on blue" if selected else _STATUS_STYLES.get(row.status, "")
+            rows.append(MenuRow(f"{val + 1:>2}. {row.label}", row.status, row.status in _FINISHED))
         else:
-            line = f"{marker}      {val.label:<32} {val.status}"
-            style = "bold white on blue" if selected else "dim"
-        body.append(line, style=style or None)
+            rows.append(MenuRow(f"      {val.label}", val.status, muted=True))
 
+    prompt, style = "", {}
     if state.confirm is not None:
         row = state.rows[state.confirm]
-        group = state._group(row)
         n_recorded = sum(
-            1 for ex in group.exercises for s in ex.sets if s.actual_reps is not None
+            s.actual_reps is not None for ex in state._group(row).exercises for s in ex.sets
         )
-        body.append(
-            f"\n\nRedo {row.label}? Clears {n_recorded} recorded set(s)"
-            " — y = yes, any other key = no",
-            style="bold red",
+        prompt = (
+            f"Redo {row.label}? Clears {n_recorded} recorded set(s)"
+            " — y = yes, any other key = no"
         )
+        style = {"prompt_style": LATE}
     elif state.digits:
-        body.append(f"\n\nGo to row: {state.digits}_", style="bold yellow")
+        prompt = f"Go to row: {state.digits}_"
+    return Menu("Jump to", tuple(rows), state.cursor, prompt, hints=JUMP_KEYS, **style)
 
-    return Panel(
-        body, title="Jump to", border_style="magenta", expand=True, padding=(1, 2),
-        subtitle="↑/↓/k/j move • →/l sets • ← collapse • Enter jump • r redo • Esc/q cancel",
-    )
+
+def render_edit_panel(state: EditMenuState, rest: tuple[str, str] = ("", REST)) -> Menu:
+    """`rest` is the ui.rest_line of the rest that goes on meanwhile."""
+    rows = tuple(MenuRow(row.label, row.status) for row in state.rows)
+    return Menu("Edit a set", rows, state.cursor, *rest, hints=EDIT_KEYS)

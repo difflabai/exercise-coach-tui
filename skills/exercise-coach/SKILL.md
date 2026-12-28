@@ -38,7 +38,8 @@ since superseded.
 
 One output file:
 
-**`/mnt/user-data/outputs/workout.json`** — A cassette file conforming to the Workout Cassette
+**`/mnt/user-data/outputs/workout-YYYY-MM-DD.json`** — A cassette file, named after its
+`meta.date`, conforming to the Workout Cassette
 Format Specification v1.2. Contains phases, exercise groups, set targets, rest timers, timed hold
 cues, and all voice lines pre-rendered for the session. The user feeds this to the playback TUI
 (`coach.py`). Always validate with `scripts/validate.py` before presenting.
@@ -229,10 +230,11 @@ target gap between cues.
 
 ### Step 4: Validate and Output
 
-Write the cassette to `/mnt/user-data/outputs/workout.json`, then run the validator:
+Write the cassette to `/mnt/user-data/outputs/workout-YYYY-MM-DD.json` (the date is `meta.date`),
+then run the validator:
 
 ```bash
-python <skill_path>/scripts/validate.py /mnt/user-data/outputs/workout.json
+python <skill_path>/scripts/validate.py /mnt/user-data/outputs/workout-YYYY-MM-DD.json
 ```
 
 The validator mechanically checks every structural invariant: array-length agreement (sets and
@@ -246,7 +248,10 @@ Two things the validator can't check — verify these yourself:
 - [ ] Rest values match `references/exercises.md` recipes (unless the project overrides)
 - [ ] Loads match the training log and respect equipment constraints; paused movements absent
 
-Then present the file with present_files so the user can download it.
+Then present the file with present_files so the user can download it. Tell them in one line that
+there is nothing to paste: once it is in `~/Downloads`, `coach` offers it and Enter starts it, and
+a running `coach --watch` notices it by itself. `coach` only offers a workout whose `meta.date` is
+today, so set that to the day the user will train.
 
 ---
 
@@ -289,8 +294,8 @@ new users.
 6. Generate warmup circuit (2 rounds, matched to main work)
 7. Structure main work into groups (supersets where natural, unless a gate says straight sets)
 8. Generate all voice lines with history context; timed hold cues for isometrics
-9. Write `/mnt/user-data/outputs/workout.json`, run `scripts/validate.py`, fix until VALID
-10. Present the file
+9. Write `/mnt/user-data/outputs/workout-YYYY-MM-DD.json`, run `scripts/validate.py`, fix until VALID
+10. Present the file, and say that `coach` picks it up from `~/Downloads`
 
 **User:** "Make a cassette for this: bench 4x10 55lbs, rows 4x10 55lbs, curls 3x10 35lbs, planks 3x45s"
 
@@ -301,7 +306,7 @@ new users.
 4. Generate warmup matched to the movements
 5. Generate voice lines (generic but good — no history available)
 6. Generate plank timed cues
-7. Validate and output `workout.json`
+7. Validate and output `workout-YYYY-MM-DD.json`
 
 ---
 

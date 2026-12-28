@@ -15,11 +15,11 @@ from io import StringIO
 from rich.console import Console
 
 from exercise_coach.cassette import load_cassette_from_dict
+from exercise_coach.models import Group
 from exercise_coach.state import format_exercise_log, render_log
 from exercise_coach.ui import (
-    build_active_panel_straight,
-    build_active_panel_superset,
     build_overview,
+    build_set_panel,
 )
 
 
@@ -27,6 +27,13 @@ def render_to_text(renderable, width: int = 100) -> str:
     console = Console(file=StringIO(), record=True, width=width)
     console.print(renderable)
     return console.export_text()
+
+
+def straight_panel(ex, round_idx: int, rounds: int):
+    """The set panel of an exercise that is a group of its own."""
+    return build_set_panel(
+        Group(type="straight", rounds=rounds, rest=0, exercises=[ex]), round_idx, 0,
+    )
 
 
 def complete_all(cassette) -> None:
@@ -58,7 +65,7 @@ class TestV11Unchanged:
         c = load_cassette_from_dict(v11_cassette(
             {"name": "Goblet Squat", "load": "24kg", "reps": 10}, rounds=3))
         ex = c.phases[0].groups[0].exercises[0]
-        text = render_to_text(build_active_panel_straight(ex, 0, 3))
+        text = render_to_text(straight_panel(ex, 0, 3))
         assert "Round 1 of 3  •  10 reps" in text
         assert "/side" not in text
         assert "·" not in text
@@ -67,7 +74,7 @@ class TestV11Unchanged:
         c = load_cassette_from_dict(v11_cassette(
             {"name": "Plank", "load": "BW", "timed": True, "reps": 30}, rounds=2))
         ex = c.phases[0].groups[0].exercises[0]
-        text = render_to_text(build_active_panel_straight(ex, 1, 2))
+        text = render_to_text(straight_panel(ex, 1, 2))
         assert "Round 2 of 2  •  30s hold" in text
 
     def test_superset_panel_rep_labels_unchanged(self):
@@ -75,7 +82,7 @@ class TestV11Unchanged:
             [{"name": "Bench Press", "load": "60kg", "reps": 8},
              {"name": "Bent-over Row", "load": "50kg", "reps": 10}],
             rounds=3, group_type="superset"))
-        text = render_to_text(build_active_panel_superset(c.phases[0].groups[0], 0, 0))
+        text = render_to_text(build_set_panel(c.phases[0].groups[0], 0, 0))
         assert "► Bench Press  •  8 reps  •  60kg" in text
         assert "  Bent-over Row  •  10 reps  •  50kg" in text
 
@@ -122,14 +129,14 @@ class TestTempo:
         ex = rdl_group.exercises[0]
         assert ex.tempo == "3s eccentric"
         for round_idx in range(rdl_group.rounds):
-            text = render_to_text(build_active_panel_straight(ex, round_idx, rdl_group.rounds))
+            text = render_to_text(straight_panel(ex, round_idx, rdl_group.rounds))
             assert "13 reps · 3s eccentric" in text
 
     def test_tempo_absent_on_other_exercises(self, fixture_cassette):
         c = fixture_cassette("v12_fields")
         bench = c.phases[0].groups[0].exercises[0]
         assert bench.tempo is None
-        text = render_to_text(build_active_panel_superset(c.phases[0].groups[0], 0, 0))
+        text = render_to_text(build_set_panel(c.phases[0].groups[0], 0, 0))
         assert "eccentric" not in text
 
     def test_tempo_in_overview(self, fixture_cassette):
@@ -155,7 +162,7 @@ class TestPerSide:
         c = fixture_cassette("v12_fields")
         group = c.phases[0].groups[0]
         assert group.exercises[1].per_side is True
-        text = render_to_text(build_active_panel_superset(group, 0, 1))
+        text = render_to_text(build_set_panel(group, 0, 1))
         assert "► One-Arm DB Rows  •  10/side  •  55 lbs" in text
         assert "DB Bench Press  •  10 reps  •  55 lbs" in text  # untouched
 
@@ -164,7 +171,7 @@ class TestPerSide:
             {"name": "Bulgarian Split Squat", "load": "35 lbs", "reps": 12, "per_side": True})
         data["version"] = "1.2"
         c = load_cassette_from_dict(data)
-        text = render_to_text(build_active_panel_straight(c.phases[0].groups[0].exercises[0], 0, 4))
+        text = render_to_text(straight_panel(c.phases[0].groups[0].exercises[0], 0, 4))
         assert "12/side" in text
         assert "12 reps" not in text
 
@@ -189,7 +196,7 @@ class TestPerSide:
              "reps": 30, "per_side": True}, rounds=2)
         data["version"] = "1.2"
         c = load_cassette_from_dict(data)
-        text = render_to_text(build_active_panel_straight(c.phases[0].groups[0].exercises[0], 0, 2))
+        text = render_to_text(straight_panel(c.phases[0].groups[0].exercises[0], 0, 2))
         assert "30s/side" in text
 
     def test_timed_per_side_keeps_single_timer(self, make_player):
@@ -220,7 +227,7 @@ class TestBothFields:
 
     def test_ordering_in_straight_panel(self):
         c = load_cassette_from_dict(self.make())
-        text = render_to_text(build_active_panel_straight(c.phases[0].groups[0].exercises[0], 0, 4))
+        text = render_to_text(straight_panel(c.phases[0].groups[0].exercises[0], 0, 4))
         assert "12/side · 3s eccentric" in text
 
     def test_ordering_in_superset_panel(self):
@@ -229,7 +236,7 @@ class TestBothFields:
         data["phases"][0]["groups"][0]["exercises"].append(
             {"name": "DB Bench Press", "load": "55 lbs", "reps": 10})
         c = load_cassette_from_dict(data)
-        text = render_to_text(build_active_panel_superset(c.phases[0].groups[0], 0, 0))
+        text = render_to_text(build_set_panel(c.phases[0].groups[0], 0, 0))
         assert "12/side · 3s eccentric" in text
 
     def test_ordering_in_overview(self):
@@ -294,6 +301,6 @@ class TestUnknownFieldsIgnored:
         ex = c.phases[0].groups[0].exercises[0]
         assert ex.name == "Squat"
         assert [s.reps for s in ex.sets] == [10, 10]
-        text = render_to_text(build_active_panel_straight(ex, 0, 2))
+        text = render_to_text(straight_panel(ex, 0, 2))
         assert "10 reps" in text
         assert "foo" not in text
