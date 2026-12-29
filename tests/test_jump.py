@@ -16,11 +16,14 @@ from exercise_coach import cli
 from exercise_coach import state as state_mod
 from exercise_coach.cassette import load_cassette_from_dict, rounds_completed
 from exercise_coach.jumpmenu import (
+    EditMenuState,
     JumpMenuState,
     JumpTarget,
     build_jump_rows,
     build_set_rows,
     match_only,
+    recorded_rows,
+    render_edit_panel,
     render_jump_panel,
 )
 from exercise_coach.player import play_only_group
@@ -170,6 +173,52 @@ class TestSetRows:
 # ---------------------------------------------------------------------------
 
 
+class TestRecordedRows:
+    def recorded(self):
+        c = load_cassette_from_dict(two_phase_cassette(
+            [group(ex("Jacks", 20))],
+            [group(ex("Bench", 8), ex("Row", 12), type="superset", rounds=2)],
+        ))
+        for place, actual in (((0, 0, 0, 0), 25), ((1, 0, 0, 0), 8), ((1, 0, 0, 1), 5)):
+            phase, gi, round_idx, ex_idx = place
+            s = c.phases[phase].groups[gi].exercises[ex_idx].sets[round_idx]
+            s.actual_reps, s.failure = actual, actual < s.reps
+        return c
+
+    def test_lists_only_sets_with_a_result_and_says_where_they_are(self):
+        assert [(r.place, r.label, r.status) for r in recorded_rows(self.recorded())] == [
+            ((0, 0, 0, 0), "set 1 · Jacks ×20", "▴ 25"),
+            ((1, 0, 0, 0), "set 1 · Bench ×8", "✓ 8"),
+            ((1, 0, 0, 1), "set 1 · Row ×12", "✗ 5 (failed)"),
+        ]
+
+    def test_the_cursor_starts_on_the_last_one_or_on_the_one_asked_for(self):
+        c = self.recorded()
+        assert EditMenuState(c).handle_key("enter")[1].place == (1, 0, 0, 1)
+        assert EditMenuState(c, (0, 0, 0, 0)).handle_key("enter")[1].place == (0, 0, 0, 0)
+        assert EditMenuState(c, (1, 0, 1, 1)).handle_key("enter")[1].place == (1, 0, 0, 1)
+
+    def test_arrows_move_and_stop_at_the_ends(self):
+        state = EditMenuState(self.recorded())
+        for key in ("down", "up", "k", "up", "up", "down"):
+            assert state.handle_key(key) is None
+        kind, row = state.handle_key("enter")
+        assert (kind, row.place) == ("edit", (1, 0, 0, 0))
+
+    @pytest.mark.parametrize("key", ["esc", "q"])
+    def test_cancel(self, key):
+        assert EditMenuState(self.recorded()).handle_key(key) == ("cancel", None)
+
+    def test_nothing_recorded_can_only_be_left(self):
+        c = load_cassette_from_dict(cassette(group(ex("Squat", 10))))
+        state = EditMenuState(c)
+        assert [state.handle_key(k) for k in ("enter", "up", "down")] == [None] * 3
+
+    def test_panel_marks_the_cursor(self):
+        text = render_to_text(render_edit_panel(EditMenuState(self.recorded())))
+        assert "❯ set 1 · Row ×12" in text
+
+
 def three_group_state(cur: int = 0) -> JumpMenuState:
     c = load_cassette_from_dict(cassette(group(ex("A")), group(ex("B")), group(ex("C"))))
     return JumpMenuState(c, 0, cur)
@@ -213,7 +262,7 @@ class TestJumpMenuState:
         state.handle_key("9")
         assert state.handle_key("enter") is None  # menu stays open
         assert state.digits == ""  # buffer cleared for a retry
-        # Backspace edits the buffer (get_failure_reps pattern).
+        # Backspace edits the buffer.
         state.handle_key("1")
         state.handle_key("2")
         state.handle_key("\x7f")
@@ -416,13 +465,12 @@ class TestPlayerJump:
         bench, row = h.cassette.phases[0].groups[0].exercises
         assert bench.sets[0].actual_reps == 8
         assert row.sets[0].actual_reps == 12
-        # Bench performed exactly once: Bench 1 + G2 (set+round) 2 + Row 1 +
-        # G1 round 1 = 5 set chimes. A replayed Bench would add one.
-        assert no_audio.sounds.count(b"set_complete") == 5
-        assert no_audio.sounds.count(b"group_complete") == 2
+        # Bench performed exactly once: one sound per set, for Bench, G2's
+        # Squat and Row. A replayed Bench would add one.
+        assert no_audio.sounds == [b"set_complete", b"group_complete", b"session_complete"]
         # The Next-up order proves the jump actually happened mid-set: with
         # 'j' dead on the rep-set screen the run would collapse to
-        # [Bench and Row, Squat] and still satisfy the counts above.
+        # [Bench and Row, Squat] and still satisfy the sounds above.
         next_ups = [s for s in no_audio.spoken if s.startswith("Next up: ")]
         assert next_ups == [
             "Next up: Bench and Row", "Next up: Squat", "Next up: Bench and Row",
@@ -478,8 +526,8 @@ class TestPlayerJump:
         bench, row = h.cassette.phases[0].groups[0].exercises
         assert row.sets[0].actual_reps == 12
         assert bench.sets[0].actual_reps == 8
-        # Row 1 + G2 (set+round) 2 + Bench 1 + G1 round 1 = 5.
-        assert no_audio.sounds.count(b"set_complete") == 5
+        # Row, then G2's Squat, then Bench: one sound each.
+        assert no_audio.sounds == [b"set_complete", b"group_complete", b"session_complete"]
         # After the single set the flow went to G2 before revisiting G1.
         spoken = no_audio.spoken
         assert spoken.index("Next up: Squat") < spoken.index("Next up: Bench and Row", 1)
@@ -603,9 +651,9 @@ class TestPlayerJump:
         assert h.player.is_complete()
         assert no_audio.spoken.count("Round 1 done.") == 1
         assert "Round 2 done." not in no_audio.spoken
-        # r0 set + r0 round + r2 set + r2 round = 4; a phantom round-1
-        # completion would add a fifth chime (and a second rest).
-        assert no_audio.sounds.count(b"set_complete") == 4
+        # One sound for r0 and one for r2; a phantom round-1 completion would
+        # add a third (and a second rest).
+        assert no_audio.sounds == [b"set_complete", b"session_complete"]
 
     def test_two_interrupted_rests_are_both_owed(self, make_player, no_audio):
         """Interrupting B's rest must not cancel A's still-pending rest: each
@@ -643,7 +691,7 @@ class TestPlayerJump:
         only path anymore)."""
         g = group(ex("Bench", 8), ex("Row", 12), type="superset")
         g["voice_group_complete"] = "Superset complete."
-        h = make_player(cassette(g), keys=["enter"])
+        h = make_player(cassette(g, group(ex("Squat", 10))), keys=["enter"])
         h.cassette.phases[0].groups[0].exercises[0].sets[0].actual_reps = 8  # Bench done
 
         h.player.play_single_set(h.live, JumpTarget(0, 0, ex_idx=1, round_idx=0))
@@ -665,8 +713,8 @@ class TestPlayerJump:
         self, make_player, no_audio,
     ):
         """Full-run version: finishing the cassette through a set-level jump
-        plays the group fanfare exactly once (not zero, not doubled by the
-        play_group re-entry)."""
+        plays the fanfare exactly once (not zero, not doubled by the
+        play_group re-entry). It is the session's, as nothing is left."""
         g = group(ex("Bench", 8), ex("Row", 12), type="superset")
         g["voice_group_complete"] = "Superset complete."
         keys = [
@@ -679,7 +727,7 @@ class TestPlayerJump:
         h.run()
 
         assert h.player.is_complete()
-        assert no_audio.sounds.count(b"group_complete") == 1
+        assert no_audio.sounds == [b"set_complete", b"session_complete"]
         assert no_audio.spoken.count("Superset complete.") == 1
 
     def test_abandoned_single_set_detour_keeps_group_skipped(self, make_player):

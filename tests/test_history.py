@@ -3,7 +3,9 @@
 Covers: the record shape (full and partial), one appended line per session
 (normal end, Ctrl-C stop, --only partial), durations measured on the player's
 fake clock, corrupt-line resilience when reading, last-session-for-title
-lookup, and build_summary_table snapshots with and without a prior session.
+lookup, build_summary_table snapshots with and without a prior session, and
+the queries built on the records: active duration, done-detection, last
+performance and the training profile.
 
 All hermetic: history.jsonl lands in tmp_path via conftest's isolated_state,
 audio/TTS are recorded (no_audio), and every session is driven headlessly on
@@ -11,10 +13,11 @@ a FakeClock with ScriptedKeys.
 """
 
 import json
+from datetime import date
 from io import StringIO
 
 import pytest
-from conftest import FakeClock, ScriptedKeys
+from conftest import LEAVE, FakeClock, ScriptedKeys
 from rich.console import Console
 
 from exercise_coach import history
@@ -44,10 +47,11 @@ def cassette(*groups: dict, title: str = "Test") -> dict:
 
 
 def run_session(raw: dict, keys: list[str]) -> float:
-    """play_cassette on a fresh parse of `raw`; returns the elapsed fake time."""
+    """play_cassette on a fresh parse of `raw`, with an Enter that leaves the
+    finish screen; returns the elapsed fake time."""
     cass = load_cassette_from_dict(raw)
     clock = FakeClock()
-    play_cassette(cass, now=clock.now, read_key=ScriptedKeys(keys), sleep=clock.sleep)
+    play_cassette(cass, now=clock.now, read_key=ScriptedKeys([*keys, *LEAVE]), sleep=clock.sleep)
     return clock.t - 1_000_000.0
 
 
@@ -91,11 +95,11 @@ class TestBuildRecord:
             "matched_name": None,
             "duration_seconds": 123,
             "groups": [
-                {"skipped": False, "exercises": [{"name": "Squat", "sets": [
+                {"skipped": False, "exercises": [{"name": "Squat", "load": "", "sets": [
                     {"target": 10, "actual": 10, "failure": False, "timed": False},
                     {"target": 10, "actual": 6, "failure": True, "timed": False},
                 ]}]},
-                {"skipped": True, "exercises": [{"name": "Plank", "sets": [
+                {"skipped": True, "exercises": [{"name": "Plank", "load": "", "sets": [
                     {"target": 20, "actual": None, "failure": False, "timed": True},
                 ]}]},
             ],
@@ -111,6 +115,22 @@ class TestBuildRecord:
         assert record["partial"] is True
         assert record["matched_name"] == "Plank"
         assert [e["name"] for g in record["groups"] for e in g["exercises"]] == ["Plank"]
+
+    def test_optional_fields_are_added_only_when_known(self):
+        cass = self.make_played_cassette()
+        bare = history.build_record(cass, 100, {}, timestamp="2026-07-12T09:00:00")
+        full = history.build_record(
+            cass, 100, {}, timestamp="2026-07-12T09:00:00",
+            active_seconds=80.6, cassette_hash="abc",
+        )
+        assert full == {**bare, "active_seconds": 81, "cassette_hash": "abc"}
+
+    def test_load_is_recorded_per_exercise(self):
+        cass = load_cassette_from_dict(cassette(
+            group({**ex("Split Squat"), "load": "40 lbs"}, {**ex("Calf Raise"), "load": "BW"}),
+        ))
+        record = history.build_record(cass, 0, {})
+        assert [e["load"] for e in record["groups"][0]["exercises"]] == ["40 lbs", "BW"]
 
     def test_timestamp_defaults_to_now_iso(self):
         from datetime import datetime
@@ -181,7 +201,7 @@ class TestAppendPerSession:
         in the record's duration, not silently dropped."""
         cass = load_cassette_from_dict(cassette(group(ex("Squat")), title="Paused Day"))
         clock = FakeClock()
-        keys = ScriptedKeys(["enter"] + [""] * 20 + ["enter"])  # 5s of play
+        keys = ScriptedKeys(["enter"] + [""] * 20 + ["enter", *LEAVE])  # 5s of play, finish
         play_cassette(
             cass, now=clock.now, read_key=keys, sleep=clock.sleep,
             prior_elapsed=60.0,
@@ -267,6 +287,26 @@ class TestReading:
         records = history.read_records()
         assert [r["title"] for r in records] == ["Good One", "Good Two"]
 
+    def test_undecodable_bytes_cost_only_their_own_line(self):
+        append_line(json.dumps(make_record("Before", timestamp="2026-07-01T08:00:00")))
+        with open(history.history_file(), "ab") as f:
+            f.write(b'{"title": "\xc3\n')
+        append_line(json.dumps(make_record("After", timestamp="2026-07-02T08:00:00")))
+        assert [r["title"] for r in history.read_records()] == ["Before", "After"]
+
+    def test_a_write_cut_short_does_not_swallow_the_next_record(self):
+        history.append_record(make_record("Before", timestamp="2026-07-01T08:00:00"))
+        with open(history.history_file(), "a") as f:
+            f.write('{"title": "Cut sho')  # no newline: the process died here
+        history.append_record(make_record("After", timestamp="2026-07-02T08:00:00"))
+        history.append_record(make_record("Later", timestamp="2026-07-03T08:00:00"))
+        assert [r["title"] for r in history.read_records()] == ["Before", "After", "Later"]
+
+    def test_unwritable_history_never_raises(self, isolated_state):
+        isolated_state.write_text("a file where the data dir belongs")
+        history.append_record(make_record("Lost", timestamp="2026-07-01T08:00:00"))
+        assert history.read_records() == []
+
     def test_last_session_picks_the_right_title_and_most_recent(self):
         history.append_record(make_record("Push Day", timestamp="2026-07-01T08:00:00", duration=100))
         history.append_record(make_record("Pull Day", timestamp="2026-07-02T08:00:00", duration=200))
@@ -307,6 +347,11 @@ class TestSummaryTable:
         row.sets[1].failure = True
         cass.phases[0].groups[2].skipped = True
         return history.build_record(cass, 23 * 60 + 41, {}, timestamp="2026-07-12T09:00:00")
+
+    def test_a_long_title_is_not_cut(self):
+        record = self.this_session_record() | {"title": "Upper body with a very long name indeed"}
+        assert "Upper body with a very long name indeed" in " ".join(
+            render(build_summary_table(record, None)).split())
 
     def test_without_a_prior_session_no_comparison_column(self):
         text = render(build_summary_table(self.this_session_record(), None))
@@ -387,7 +432,7 @@ class TestSummaryTable:
 
         # Resume the same progressed cassette (what cli's resume flow does).
         clock2 = FakeClock()
-        keys = ScriptedKeys(["enter"] + [""] * 8 + ["enter", "enter"])
+        keys = ScriptedKeys(["enter"] + [""] * 8 + ["enter", "enter", *LEAVE])
         play_cassette(cass, now=clock2.now, read_key=keys, sleep=clock2.sleep)
         out = capsys.readouterr().out
         assert "vs last (2026-07-01)" in out  # the real session, not today's stub
@@ -424,3 +469,249 @@ class TestSummaryTable:
         with pytest.raises(KeyboardInterrupt):
             play_cassette(cass2, now=clock2.now, read_key=read_key, sleep=clock2.sleep)
         assert "Session summary" not in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Queries over the records
+# ---------------------------------------------------------------------------
+
+
+def played(
+    *exercises: tuple, day: str = "2026-07-01", partial: bool = False, **extra,
+) -> dict:
+    """A record as written to disk. Each exercise is (name, load, [reps...]);
+    a rep count of None is a set that was never recorded."""
+    return {
+        "schema_version": 1, "timestamp": f"{day}T08:00:00", "title": "Sample Day",
+        "partial": partial, "matched_name": None,
+        "groups": [
+            {"skipped": False, "exercises": [{"name": name, "load": load, "sets": [
+                {"target": 10, "actual": r, "failure": False, "timed": False} for r in reps
+            ]}]}
+            for name, load, reps in exercises
+        ],
+        **extra,
+    }
+
+
+SQUAT = ("Squat", "24kg", [10])
+
+# Lines a hand edit or an interrupted write can leave behind: valid JSON
+# objects with the wrong things inside.
+MANGLED = [
+    {},
+    {"timestamp": None, "groups": None},
+    {"timestamp": 12345, "groups": ["junk", {"exercises": [None, {"sets": [5]}]}]},
+    {"timestamp": "yesterday", "groups": [{"exercises": [{"name": 7, "sets": [{"actual": 3}]}]}]},
+    {"timestamp": "2026-07-01T08:00:00", "cassette_hash": ["x"], "groups": [
+        {"exercises": [{"name": "Squat", "load": 5, "sets": [{"actual": "ten"}, {"actual": True}]}]},
+    ]},
+]
+
+
+class TestActiveDuration:
+    def test_active_seconds_win_over_the_wall_clock(self):
+        record = {"duration_seconds": 40_000, "active_seconds": 2400}
+        assert history.record_active_duration(record) == 2400
+        assert history.record_duration(record) == 40_000
+
+    def test_old_records_fall_back_to_a_believable_wall_clock(self):
+        assert history.record_active_duration({"duration_seconds": 2700}) == 2700
+        limit = history.MAX_WALL_SECONDS
+        assert history.record_active_duration({"duration_seconds": limit}) == limit
+
+    @pytest.mark.parametrize("record", [
+        {"duration_seconds": 14 * 3600},  # left open overnight
+        {"duration_seconds": -30},
+        {"duration_seconds": "long"},
+        {},
+    ])
+    def test_unknown_is_zero(self, record):
+        assert history.record_active_duration(record) == 0
+
+    @pytest.mark.parametrize("bad", [0, -5, None, True, "50m", float("nan"), float("inf")])
+    def test_a_useless_active_value_falls_back_too(self, bad):
+        assert history.record_active_duration(
+            {"active_seconds": bad, "duration_seconds": 1800}) == 1800
+
+
+class TestDoneDetection:
+    def test_a_paste_matches_the_downloaded_file(self):
+        data = {"version": "1.2", "meta": {"title": "Über – Day"}, "phases": []}
+        compact = history.content_hash(json.dumps(data))
+        assert history.content_hash(json.dumps(data, indent=2, ensure_ascii=False)) == compact
+        assert history.content_hash("\ufeff" + json.dumps(data, indent=4) + "\r\n\n") == compact
+
+    def test_any_changed_value_is_another_workout(self):
+        assert history.content_hash('{"reps": 10}') != history.content_hash('{"reps": 11}')
+
+    def test_text_workouts_ignore_only_line_noise(self):
+        text = history.content_hash("Squat 3x10 | 24kg\nRow 3x8")
+        assert history.content_hash("Squat 3x10 | 24kg  \r\nRow 3x8\r\n") == text
+        assert history.content_hash("Squat 3x10 | 24kg\nRow 3x9") != text
+
+    @pytest.mark.parametrize("text", ["", "{broken", "[" * 100_000, '"\\ud800"', "\ud800"])
+    def test_every_text_has_a_hash(self, text):
+        assert len(history.content_hash(text)) == 64
+
+    def test_completed_hashes_lists_only_finished_workouts(self):
+        history.append_record(played(SQUAT, cassette_hash="done"))
+        history.append_record(played(SQUAT, cassette_hash="aborted", partial=True))
+        history.append_record(played(SQUAT))  # from before hashes were stored
+        assert history.completed_hashes() == {"done"}
+
+    def test_finishing_after_an_abort_counts_as_done(self):
+        records = [
+            played(SQUAT, cassette_hash="a", partial=True), played(SQUAT, cassette_hash="a"),
+        ]
+        assert history.completed_hashes(records=records) == {"a"}
+
+    def test_no_history_and_mangled_records(self):
+        assert history.completed_hashes() == set()
+        assert history.completed_hashes(records=MANGLED) == set()
+
+
+class TestLastPerformance:
+    def test_most_recent_session_with_the_exercise(self):
+        history.append_record(played(("Row", "50 lbs", [8, 8]), day="2026-07-01"))
+        history.append_record(played(("Row", "55 lbs", [9, 9, 7]), day="2026-07-08"))
+        history.append_record(played(SQUAT, day="2026-07-10"))
+        assert history.last_performance("Row") == history.LastPerformance(
+            date=date(2026, 7, 8), load="55 lbs", sets=(9, 9, 7),
+        )
+        assert history.last_performance("Curl") is None
+
+    def test_no_history(self):
+        assert history.last_performance("Row") is None
+
+    def test_name_ignores_case_and_spacing_but_nothing_else(self):
+        records = [played(("DB  Row", "50 lbs", [8]))]
+        assert history.last_performance(" db row ", records=records) is not None
+        assert history.last_performance("DB Row (feeler)", records=records) is None
+
+    def test_sessions_where_it_was_never_done_are_passed_over(self):
+        records = [
+            played(("Row", "50 lbs", [8, 8]), day="2026-07-01"),
+            played(("Row", "55 lbs", [None, None]), day="2026-07-08"),  # skipped that day
+        ]
+        assert history.last_performance("Row", records=records).load == "50 lbs"
+
+    def test_only_recorded_sets_are_listed(self):
+        records = [played(("Row", "50 lbs", [8, None, 6]))]
+        assert history.last_performance("Row", records=records).sets == (8, 6)
+
+    def test_a_warmup_feeler_does_not_hide_the_working_sets(self):
+        record = played(("Row", "20 lbs", [8]), ("Squat", "", [10]), ("Row", "55 lbs", [9, 9]))
+        last = history.last_performance("Row", records=[record])
+        assert (last.load, last.sets) == ("55 lbs", (9, 9))
+
+    def test_the_session_being_resumed_is_not_last_time(self):
+        records = [
+            played(("Row", "50 lbs", [8, 8]), day="2026-07-01", cassette_hash="old"),
+            played(("Row", "55 lbs", [9]), day="2026-07-08", partial=True, cassette_hash="now"),
+        ]
+        last = history.last_performance("Row", records=records, current_hash="now")
+        assert last.load == "50 lbs"
+        # Any other aborted run is a real earlier performance.
+        assert history.last_performance("Row", records=records).load == "55 lbs"
+
+    def test_repeating_a_workout_or_an_only_run_still_counts(self):
+        """Same file, but a session of its own: finished, or an --only detour."""
+        finished = played(("Row", "50 lbs", [8]), cassette_hash="now")
+        only = played(("Row", "55 lbs", [9]), cassette_hash="now", partial=True)
+        only["matched_name"] = "Row"
+        for record in (finished, only):
+            assert history.last_performance("Row", records=[record], current_hash="now")
+
+    def test_real_records_round_trip_including_holds_and_beaten_targets(self):
+        cass = load_cassette_from_dict(cassette(
+            group({**ex("Row", 9), "load": "55 lbs"}, rounds=2),
+            group(ex("Plank", 30, timed=True)),
+        ))
+        row, plank = (g.exercises[0] for g in cass.phases[0].groups)
+        row.sets[0].actual_reps, row.sets[1].actual_reps = 9, 12
+        plank.sets[0].actual_reps = 30
+        history.append_record(history.build_record(cass, 60, {}, timestamp="2026-07-12T09:00:00"))
+        assert history.last_performance("Row") == history.LastPerformance(
+            date(2026, 7, 12), "55 lbs", (9, 12), timed=False)
+        assert history.last_performance("Plank") == history.LastPerformance(
+            date(2026, 7, 12), "", (30,), timed=True)
+
+    def test_records_from_before_loads_were_stored(self):
+        record = played(("Row", "", [8]))
+        del record["groups"][0]["exercises"][0]["load"]
+        assert history.last_performance("Row", records=[record]).load == ""
+
+    def test_mangled_records_are_passed_over(self):
+        good = played(("Row", "50 lbs", [8]))
+        assert history.last_performance("Row", records=[good, *MANGLED]).load == "50 lbs"
+        assert history.last_performance("Squat", records=MANGLED) is None
+        undated = history.last_performance("7", records=MANGLED)
+        assert (undated.date, undated.sets) == (None, (3,))
+
+
+class TestTrainingProfile:
+    TODAY = date(2026, 7, 15)  # a Wednesday; the week began on Monday the 13th
+
+    def profile(self, *days: str, today: date = TODAY) -> tuple:
+        return history.training_profile(today, records=[played(SQUAT, day=d) for d in days])
+
+    def test_no_history(self):
+        assert history.training_profile(self.TODAY) == (0, 0, 0)
+
+    def test_reads_the_file_and_names_its_fields(self):
+        history.append_record(played(SQUAT, day="2026-07-13"))
+        profile = history.training_profile(self.TODAY)
+        assert (profile.sessions, profile.sessions_this_week, profile.week_streak) == (1, 1, 1)
+
+    def test_consecutive_weeks(self):
+        assert self.profile("2026-06-30", "2026-07-08", "2026-07-13", "2026-07-15") == (4, 2, 3)
+
+    def test_a_week_runs_monday_to_sunday(self):
+        assert self.profile("2026-07-12") == (1, 0, 1)
+        assert self.profile("2026-07-13", today=date(2026, 7, 19)) == (1, 1, 1)
+
+    def test_this_week_still_empty_keeps_the_streak(self):
+        assert self.profile("2026-07-01", "2026-07-08") == (2, 0, 2)
+
+    def test_a_missed_week_ends_the_streak(self):
+        assert self.profile("2026-06-23", "2026-07-08", "2026-07-14") == (3, 1, 2)
+        assert self.profile("2026-06-23", "2026-06-30") == (2, 0, 0)
+
+    def test_streak_crosses_the_new_year(self):
+        days = ("2026-12-21", "2026-12-31", "2027-01-05")
+        assert self.profile(*days, today=date(2027, 1, 6)) == (3, 1, 3)
+
+    def test_one_day_counts_once(self):
+        """Stopped, resumed to the end, then an --only detour."""
+        only = played(SQUAT, day="2026-07-14", partial=True)
+        only["matched_name"] = "Squat"
+        records = [
+            played(SQUAT, day="2026-07-14", partial=True), played(SQUAT, day="2026-07-14"), only,
+        ]
+        assert history.training_profile(self.TODAY, records=records) == (1, 1, 1)
+
+    def test_a_partial_day_counts_once_a_set_was_done(self):
+        done = played(SQUAT, day="2026-07-14", partial=True)
+        empty = played(("Squat", "24kg", [None]), day="2026-07-15", partial=True)
+        assert history.training_profile(self.TODAY, records=[done, empty]) == (1, 1, 1)
+
+    def test_file_order_and_future_days_do_not_matter(self):
+        assert self.profile("2026-07-14", "2026-07-01", "2027-01-01", "2026-07-08") == (3, 1, 3)
+
+    def test_mangled_records_are_passed_over(self):
+        records = [*MANGLED, played(SQUAT, day="2026-07-14")]
+        assert history.training_profile(self.TODAY, records=records) == (1, 1, 1)
+
+
+class TestReplaceRecord:
+    def test_keeps_its_place(self):
+        old, other = {"title": "A", "n": 1}, {"title": "B"}
+        history.append_record(old)
+        history.append_record(other)
+        assert history.replace_record(old, {"title": "A", "n": 2})
+        assert history.read_records() == [{"title": "A", "n": 2}, other]
+
+    def test_appends_when_it_is_gone(self):
+        assert history.replace_record({"title": "A"}, {"title": "A", "n": 2})
+        assert history.read_records() == [{"title": "A", "n": 2}]

@@ -10,7 +10,7 @@ import io
 import math
 import struct
 import subprocess as real_subprocess
-import sys
+import threading
 import types
 import wave
 
@@ -127,7 +127,7 @@ class TestScalePcm:
 
     def test_scale_wav_halves_tone_peak(self):
         tone = audio._generate_tone(440, 100, 1.0)
-        scaled = audio._scale_wav(tone, 0.5)
+        scaled = audio.scale_wav(tone, 0.5)
         full_peak = wav_peak(tone)
         half_peak = wav_peak(scaled)
         assert full_peak > 32000  # tones are generated at full amplitude
@@ -222,92 +222,63 @@ class TestTTSVolumeMapping:
         which("say")
         assert tts._tts_fallback_cmd("hi") == ["say", "[[volm 0.00]] hi"]
 
-    def test_scaler_process_scales_raw_s16le(self):
-        """The scaler child (`python -c _SCALER_SRC factor`) halves every sample."""
-        pcm = make_sine_pcm(amplitude=20000)
-        result = real_subprocess.run(
-            [sys.executable, "-c", tts._SCALER_SRC, "0.5"],
-            input=pcm, stdout=real_subprocess.PIPE, timeout=30,
-        )
-        assert result.returncode == 0
-        assert pcm_samples(result.stdout) == [int(s * 0.5) for s in pcm_samples(pcm)]
+    @pytest.fixture
+    def play_line(self, monkeypatch, which, tmp_path):
+        """Factory: play one line that piper has already rendered; returns the
+        player's (command, Popen keywords, WAV it was given on stdin)."""
+        rendered = tmp_path / "line.wav"
+        rendered.write_bytes(audio._generate_tone(440, 200, 1.0))
 
-    def test_piper_chain_is_fully_detached_below_full_volume(self, monkeypatch, which):
-        """Below 1.0 the chain is piper -> scaler process -> aplay: three real
-        subprocesses wired stdout-to-stdin, no in-process pump thread, so the
-        final utterance keeps playing after the app exits (the detached-playback
-        NOTE in tts.py) at any volume, not just >= 1.0."""
+        def play(*players):
+            which("piper", *players)
+            started = []
+
+            def popen(cmd, *, stdin, **kwargs):
+                heard = None if stdin == real_subprocess.DEVNULL else stdin.read()
+                started.append((cmd, {"stdin": stdin, **kwargs}, heard))
+                return types.SimpleNamespace(poll=lambda: 0)
+
+            monkeypatch.setattr(tts, "_render", lambda _text, _cancelled: rendered)
+            monkeypatch.setattr(
+                tts, "subprocess",
+                types.SimpleNamespace(Popen=popen, DEVNULL=real_subprocess.DEVNULL),
+            )
+            tts._start_piper("hello", threading.Event())
+            assert len(started) == 1
+            return started[0]
+
+        play.rendered = rendered
+        return play
+
+    def test_piper_line_is_scaled_on_its_way_to_aplay(self, play_line):
+        """The rendered file stays at full level, whatever the volume was."""
+        before = play_line.rendered.read_bytes()
         audio.settings.volume = 0.5
-        which("piper", "aplay")
-        monkeypatch.setattr(tts, "_piper_model", lambda: "/fake/model.onnx")
-        monkeypatch.setattr(tts, "_piper_sample_rate", lambda _m: 22050)
+        cmd, _, heard = play_line("aplay")
+        assert cmd == ["aplay", "-q", "-"]
+        assert wav_peak(heard) == pytest.approx(wav_peak(before) * 0.5, abs=2)
+        assert play_line.rendered.read_bytes() == before
 
-        spawned = []
-
-        class Proc:
-            def __init__(self, cmd, stdin=None, stdout=None, **_kw):
-                self.cmd = cmd
-                self.given_stdin = stdin
-                self.stdin = io.BytesIO() if stdin == real_subprocess.PIPE else stdin
-                self.stdout = (
-                    io.BytesIO() if stdout == real_subprocess.PIPE else stdout
-                )
-
-            def poll(self):
-                return None
-
-        monkeypatch.setattr(
-            tts, "subprocess",
-            types.SimpleNamespace(
-                Popen=lambda cmd, **kw: spawned.append(Proc(cmd, **kw)) or spawned[-1],
-                PIPE=real_subprocess.PIPE,
-                DEVNULL=real_subprocess.DEVNULL,
-            ),
-        )
-
-        procs = tts._start_piper("hello")
-        assert procs is not None and len(procs) == 3
-        piper, scaler, aplay = procs
-        assert piper.cmd[0] == "piper"
-        assert scaler.cmd[:2] == [sys.executable, "-c"]
-        assert scaler.cmd[2] == tts._SCALER_SRC
-        assert float(scaler.cmd[3]) == 0.5
-        assert aplay.cmd[0] == "aplay"
-        # wiring: piper stdout feeds the scaler, scaler stdout feeds aplay
-        assert scaler.given_stdin is piper.stdout
-        assert aplay.given_stdin is scaler.stdout
-
-    def test_piper_pipes_straight_to_aplay_at_full_volume(self, monkeypatch, which):
+    def test_piper_line_plays_unchanged_at_full_volume(self, play_line):
         audio.settings.volume = 1.0
-        which("piper", "aplay")
-        monkeypatch.setattr(tts, "_piper_model", lambda: "/fake/model.onnx")
-        monkeypatch.setattr(tts, "_piper_sample_rate", lambda _m: 22050)
+        _, _, heard = play_line("aplay")
+        assert heard == play_line.rendered.read_bytes()
 
-        spawned = []
+    @pytest.mark.parametrize("volume", [1.0, 0.5])
+    def test_piper_line_outlives_the_app_at_any_volume(self, play_line, volume):
+        """The player reads a real file rather than a pipe from this process,
+        and sits in its own session, so the final utterance is heard to the end
+        after the app exits (the NOTE in tts.py)."""
+        audio.settings.volume = volume
+        _, popen_kwargs, _ = play_line("aplay")
+        assert popen_kwargs["stdin"].closed  # ours; the player has its own copy
+        assert popen_kwargs["stdin"] != real_subprocess.PIPE
+        assert popen_kwargs["start_new_session"] is True
 
-        class Proc:
-            def __init__(self, cmd, stdin=None, stdout=None, **_kw):
-                self.cmd = cmd
-                self.given_stdin = stdin
-                self.stdin = io.BytesIO() if stdin == real_subprocess.PIPE else stdin
-                self.stdout = io.BytesIO() if stdout == real_subprocess.PIPE else stdout
-
-            def poll(self):
-                return None
-
-        monkeypatch.setattr(
-            tts, "subprocess",
-            types.SimpleNamespace(
-                Popen=lambda cmd, **kw: spawned.append(Proc(cmd, **kw)) or spawned[-1],
-                PIPE=real_subprocess.PIPE,
-                DEVNULL=real_subprocess.DEVNULL,
-            ),
-        )
-
-        procs = tts._start_piper("hello")
-        assert procs is not None and len(procs) == 2
-        piper, aplay = procs
-        assert aplay.given_stdin is piper.stdout  # no scaler in between
+    def test_afplay_gets_the_volume_as_an_option(self, play_line):
+        audio.settings.volume = 0.7
+        cmd, _, _ = play_line("afplay")
+        assert cmd == ["afplay", "-v", "0.70", str(play_line.rendered)]
 
 
 class TestSkipAtZero:
@@ -315,12 +286,6 @@ class TestSkipAtZero:
         audio.settings.muted = True
         tts.say("Next up: squats")
         assert tts.current_caption()[0] == "Next up: squats"  # caption BEFORE mute check
-        assert no_audio.spoken == []
-
-    def test_say_sync_when_muted_sets_caption_but_speaks_nothing(self, no_audio):
-        audio.settings.muted = True
-        tts.say_sync("Done")
-        assert tts.current_caption()[0] == "Done"
         assert no_audio.spoken == []
 
     def test_say_at_zero_volume_skips_speech(self, no_audio):

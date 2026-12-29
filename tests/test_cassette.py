@@ -3,6 +3,7 @@ text->cassette conversion, input-format detection, and content hashing."""
 
 import hashlib
 import json
+import re
 
 import pytest
 
@@ -12,9 +13,11 @@ from exercise_coach.cassette import (
     parse_exercise,
     parse_input,
     parse_workout,
+    read_input,
     text_to_cassette,
 )
 from exercise_coach.models import Cassette
+from exercise_coach.state import format_exercise_log
 
 # ---------------------------------------------------------------------------
 # parse_exercise
@@ -495,3 +498,119 @@ class TestCassetteContentHash:
         c.write_text('{"phases": [] }')  # one extra space
         assert cassette_content_hash(str(a)) == cassette_content_hash(str(b))
         assert cassette_content_hash(str(a)) != cassette_content_hash(str(c))
+
+
+def one_exercise(group=None, **exercise) -> dict:
+    exercise = {"name": "Squat", "load": "24 kg", "reps": 8, **exercise}
+    return {
+        "version": "1.2", "meta": {"date": "2026-07-12", "title": "Legs"},
+        "phases": [{"type": "main", "groups": [
+            {"type": "straight", "rounds": 2, "rest": 60, "exercises": [exercise], **(group or {})},
+        ]}],
+    }
+
+
+class TestValuesOfTheWrongKind:
+    """Whatever a field holds, the player gets something it can work with, and
+    the log says what it always said."""
+
+    def load(self, data):
+        cassette = load_cassette_from_dict(data)
+        return cassette, cassette.phases[0].groups[0], cassette.phases[0].groups[0].exercises[0]
+
+    @pytest.mark.parametrize(("reps", "counts_as", "logged"), [
+        ("8-10", 8, "8-10"), ("AMRAP", 0, "AMRAP"), ("10", 10, "10"), (None, 0, "None"),
+        (7.5, 7, "7.5"),
+    ])
+    def test_a_target_in_words_counts_as_its_first_number(self, reps, counts_as, logged):
+        _, group, squat = self.load(one_exercise(reps=reps))
+        target = squat.sets[0].reps
+        assert target == counts_as
+        assert json.loads(json.dumps(target)) == counts_as
+        for s in squat.sets:
+            s.actual_reps = s.reps
+        assert format_exercise_log(squat, group) == f"{'Squat':<25} 2×{logged} | 24 kg"
+
+    @pytest.mark.parametrize(("load", "logged"), [(70, " | 70"), (0, ""), (None, "")])
+    def test_a_load_that_is_no_text(self, load, logged):
+        _, group, squat = self.load(one_exercise(load=load))
+        assert format_exercise_log(squat, group) == f"{'Squat':<25} 2[0]×8{logged}"
+
+    @pytest.mark.parametrize(("tempo", "shown"), [
+        (3110, "3110"), ([3, 1], "[3, 1]"), (0, None), (None, None),
+    ])
+    def test_a_tempo_that_is_no_text(self, tempo, shown):
+        assert self.load(one_exercise(tempo=tempo))[2].tempo == shown
+
+    @pytest.mark.parametrize("rest", ["90s", -5, True, float("inf"), float("nan"), 10**30])
+    def test_a_rest_nobody_can_count_down_is_the_default(self, rest):
+        data = one_exercise({"rest": rest})
+        assert self.load(data)[1].rest == 75
+        data["meta"]["rest_default"] = 40
+        assert self.load(data)[1].rest == 40
+        data["meta"]["rest_default"] = rest
+        assert self.load(data)[1].rest == 75
+
+    def test_a_fraction_of_a_second_is_dropped(self):
+        assert self.load(one_exercise({"rest": 1.5}))[1].rest == 1
+
+    @pytest.mark.parametrize("voice", [
+        {"voice_round_complete": None, "voice_during_set": None},
+        {"voice_round_complete": "Good", "voice_during_set": [None, 3]},
+        {"voice_during_set": [[{"at_seconds": "3", "line": "x"}, {"line": "x"}, 4, {"at_seconds": 1}]]},
+    ])
+    def test_voice_lines_that_cannot_be_said_are_left_out(self, voice):
+        group = self.load(one_exercise(voice))[1]
+        assert not any(group.voice_round_complete) and not any(group.voice_during_set)
+
+    def test_a_voice_line_that_is_no_text(self):
+        assert self.load(one_exercise({"voice_intro": 5}))[1].voice_intro == "5"
+
+    @pytest.mark.parametrize("rounds", [10**30, float("inf"), "two", None])
+    def test_rounds_nobody_can_do_are_no_workout(self, rounds):
+        """And finding out takes neither time nor memory."""
+        data = one_exercise({"rounds": rounds}, sets=[{"reps": 5}])
+        assert parse_input(json.dumps(data), 75)[1] is False
+
+    def test_control_characters_stay_out_of_the_terminal(self):
+        """An escape sequence in a workout could retitle or repaint it."""
+        nasty = "a\x1b]0;b\x07c\x9bd\nf\ud83d"
+        data = one_exercise(
+            {"setup": nasty, "voice_intro": nasty, "voice_group_complete": nasty},
+            name=nasty, load=nasty, tempo=nasty,
+        )
+        data["meta"] |= {"title": nasty, "program": nasty}
+        data["context_exercises"] = [{"name": nasty, "note": nasty, "voice": nasty}]
+        data["voice"] = {"session_intro": nasty, "session_complete": nasty}
+        cassette = load_cassette_from_dict(data)
+        assert cassette.meta["title"] == cassette.phases[0].groups[0].exercises[0].name == "a ]0;b c d f "
+        words = str(cassette)
+        assert not re.search(r"\\x|\\ud", words)  # as repr spells them
+        assert cassette.phases[0].groups[0].setup == "a ]0;b c d\nf "  # its lines remain
+
+    def test_so_does_the_text_format(self):
+        assert parse_exercise("Sq\x1b[2Juat\t4x10 | 55\x07 lbs").name == "Sq [2Juat"
+
+
+class TestReadingInput:
+    def test_a_byte_order_mark_does_not_hide_the_json(self, straight_cassette):
+        text = "\ufeff" + json.dumps(straight_cassette())
+        assert parse_input(text, 75)[1] is True
+
+    @pytest.mark.parametrize("damaged", [
+        '{"phases": [1]}', '{"phases": {"a": 1}}', '{"phases": [{"groups": [{"exercises": [1]}]}]}',
+    ])
+    def test_json_of_another_shape_is_no_crash(self, damaged):
+        assert parse_input(damaged, 75)[1] is False
+
+    @pytest.mark.parametrize(("content", "reason"), [
+        (None, "No such file"), (b"\xff\xfe\x00\x01", "not a text file"),
+    ])
+    def test_an_unreadable_file_ends_in_one_line(self, tmp_path, capsys, content, reason):
+        path = tmp_path / "workout.json"
+        if content is not None:
+            path.write_bytes(content)
+        with pytest.raises(SystemExit) as exit_info:
+            read_input(str(path))
+        assert exit_info.value.code == 1
+        assert reason in capsys.readouterr().err

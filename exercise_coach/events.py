@@ -16,3 +16,7 @@ class Event(Enum):
     FAIL = auto()     # rep set failed; collect actual reps next
     REDO = auto()     # explicitly replay a completed group (clears its progress)
     JUMP = auto()     # open the jump menu (recommendations §3)
+    DID_IT = auto()   # the whole group was done away from the screen; record it
+    EDIT = auto()     # correct a recorded set (normally handled inside the screen)
+    PASTE = auto()    # the workout comes from a paste
+    QUIT = auto()     # leave the app from the waiting screen

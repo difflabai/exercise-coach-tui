@@ -9,9 +9,11 @@ one per rep set, and one to end each rest (rests happen between rounds, so
 rounds - 1 of them).
 """
 
-from conftest import FakeClock, ScriptedKeys
+import pytest
+from conftest import LEAVE, FakeClock, ScriptedKeys
 
-from exercise_coach import history
+from exercise_coach import audio, history, tts
+from exercise_coach import player as player_mod
 from exercise_coach import state as state_mod
 from exercise_coach.cassette import count_sets, load_cassette_from_dict, rounds_completed
 from exercise_coach.events import Event
@@ -95,9 +97,10 @@ def test_linear_advance_superset_and_circuit(make_player, no_audio):
     for g in h.cassette.phases[0].groups:
         for e in g.exercises:
             assert [s.actual_reps for s in e.sets] == [s.reps for s in e.sets]
-    # One set-chime per set plus one per round: (2+1)*2 + (3+1)*2 = 14.
-    assert no_audio.sounds.count(b"set_complete") == 14
-    assert no_audio.sounds.count(b"group_complete") == 2
+    # One sound per set, for the biggest thing that set completed.
+    assert no_audio.sounds == (
+        [b"set_complete"] * 3 + [b"group_complete"] + [b"set_complete"] * 5 + [b"session_complete"]
+    )
 
 
 def test_timed_hold_completes_and_fires_cues(make_player, timed_cassette, no_audio):
@@ -198,9 +201,9 @@ def test_back_then_forward_resumes_at_first_incomplete_set(make_player, no_audio
     bench, row = h.cassette.phases[0].groups[1].exercises
     assert bench.sets[0].actual_reps == 8
     assert row.sets[0].actual_reps == 12
-    # Bench was performed exactly once: G1 gives 2 set-chimes (set + round),
-    # Bench 1, then Row + round-complete = 2. A replayed Bench would add one.
-    assert no_audio.sounds.count(b"set_complete") == 5
+    # Bench was performed exactly once: one sound each for G1, Bench and Row.
+    # A replayed Bench would add one.
+    assert no_audio.sounds == [b"group_complete", b"set_complete", b"session_complete"]
 
 
 def test_pending_rest_restarts_after_back_during_rest(make_player, no_audio):
@@ -335,8 +338,8 @@ def test_back_at_first_group_bounces_and_replays(make_player, no_audio):
     assert h.player.is_complete()
     squat = h.cassette.phases[0].groups[0].exercises[0]
     assert squat.sets[0].actual_reps == 10
-    # Performed exactly once despite the bounce: one set + one round chime.
-    assert no_audio.sounds.count(b"set_complete") == 2
+    # Performed exactly once despite the bounce.
+    assert no_audio.sounds == [b"session_complete"]
 
 
 def test_back_chains_through_completed_groups(make_player, no_audio):
@@ -357,9 +360,8 @@ def test_back_chains_through_completed_groups(make_player, no_audio):
     for g in h.cassette.phases[0].groups:
         assert all(s.actual_reps is not None for s in all_sets(g))
         assert not g.skipped
-    # Nothing was replayed: each group chimed exactly once (set + round each).
-    assert no_audio.sounds.count(b"set_complete") == 6
-    assert no_audio.sounds.count(b"group_complete") == 3
+    # Nothing was replayed: each group chimed exactly once.
+    assert no_audio.sounds == [b"group_complete", b"group_complete", b"session_complete"]
 
 
 def test_arriving_at_complete_group_not_via_back_is_silent_done(make_player, no_audio):
@@ -555,7 +557,7 @@ def test_hold_f_prompts_for_seconds_held(make_player):
     assert load_state_data()["position"] == {"phase_idx": 0, "group_idx": 0, "round_idx": 1}
 
 
-def test_hold_f_input_is_clamped_to_the_target_duration(make_player):
+def test_hold_f_input_above_the_target_is_a_beat(make_player):
     cass = cassette(timed_group(seconds=30))
     keys = ["enter"] + COUNTDOWN + ["f", "9", "9", "enter"]  # 99 > 30
     h = make_player(cass, keys=keys)
@@ -563,8 +565,8 @@ def test_hold_f_input_is_clamped_to_the_target_duration(make_player):
     h.run()
 
     plank = h.cassette.phases[0].groups[0].exercises[0]
-    assert plank.sets[0].actual_reps == 30  # clamped, like get_failure_reps
-    assert plank.sets[0].failure
+    assert plank.sets[0].actual_reps == 99  # what the user says is what counts
+    assert not plank.sets[0].failure
 
 
 def test_hold_enter_early_counts_elapsed_as_a_shortfall(make_player, no_audio):
@@ -578,7 +580,7 @@ def test_hold_enter_early_counts_elapsed_as_a_shortfall(make_player, no_audio):
     assert plank.sets[0].actual_reps == 11  # the second in progress counts
     assert plank.sets[0].failure            # 11 < 30: a shortfall
     assert "Done" not in no_audio.spoken    # no full-hold voice line
-    assert no_audio.sounds.count(b"set_complete") == 2  # set + round chime
+    assert no_audio.sounds == [b"tick"] * 3 + [b"go", b"session_complete"]
 
 
 def test_hold_enter_in_final_second_rounds_to_target(make_player, no_audio):
@@ -669,7 +671,7 @@ def test_play_cassette_full_run_logs_and_clears_state(no_audio, capsys):
     ]
     cass = load_cassette_from_dict(raw)
     clock = FakeClock()
-    keys = ScriptedKeys(["enter", "enter", "enter"])  # context, transition, set
+    keys = ScriptedKeys([*["enter"] * 3, *LEAVE])  # context, transition, set, finish
 
     play_cassette(cass, now=clock.now, read_key=keys, sleep=clock.sleep)
 
@@ -687,9 +689,31 @@ def test_play_cassette_full_run_logs_and_clears_state(no_audio, capsys):
     assert not state_mod.STATE_FILE.exists()
 
 
+@pytest.mark.parametrize(("spoil", "line"), [
+    ({"load": 70}, "Goblet Squat              3×10 | 70"),
+    ({"load": None}, "Goblet Squat              3×10"),
+    ({"tempo": 3110}, "Goblet Squat              3×10 | 24kg"),
+    ({"tempo": [3, 1]}, "Goblet Squat              3×10 | 24kg"),
+    ({"reps": "8-10"}, "Goblet Squat              3×8-10 | 24kg"),
+    ({"reps": "AMRAP"}, "Goblet Squat              3×AMRAP | 24kg"),
+])
+def test_a_value_of_the_wrong_kind_does_not_end_the_workout(straight_cassette, capsys, spoil, line):
+    raw = straight_cassette(rest=5)
+    raw["phases"][0]["groups"][0]["exercises"][0].update(spoil)
+    clock = FakeClock()
+    reads = iter(range(100_000))
+    play_cassette(
+        load_cassette_from_dict(raw), now=clock.now, sleep=clock.sleep,
+        read_key=lambda: "enter" if next(reads) % 9 == 8 else "",
+    )
+    assert line in capsys.readouterr().out.splitlines()
+    assert line in state_mod.LOG_FILE.read_text().splitlines()
+    assert len(history.read_records()) == 1
+
+
 def test_play_cassette_already_complete_short_circuits(no_audio, capsys):
-    """A finished cassette prints the log, saves it once, and clears state
-    without ever starting playback (no TTY, no screens)."""
+    """A finished cassette prints the log, saves the workout once, and clears
+    state without ever starting playback (no TTY, no screens)."""
     cass = load_cassette_from_dict(cassette(group(ex("Squat", 10)), title="Done Run"))
     complete_group(cass.phases[0].groups[0])
     state_mod.save_state(cass, {"phase_idx": 0, "group_idx": 0, "round_idx": 1})
@@ -697,7 +721,7 @@ def test_play_cassette_already_complete_short_circuits(no_audio, capsys):
     def no_key():
         raise AssertionError("read_key must not be called on the short-circuit path")
 
-    play_cassette(cass, read_key=no_key)
+    play_cassette(cass, read_key=no_key, prior_elapsed=900)
 
     assert "already complete" in capsys.readouterr().out
     log = state_mod.LOG_FILE.read_text()
@@ -705,9 +729,8 @@ def test_play_cassette_already_complete_short_circuits(no_audio, capsys):
     assert "Squat" in log
     assert not state_mod.STATE_FILE.exists()  # re-runs won't append more entries
     assert no_audio.spoken == []  # no session intro/complete voice either
-    # No history record either: no workout happened in this run, and a
-    # 0-duration full record would become the next session's bogus baseline.
-    assert history.read_records() == []
+    # Saving clears the progress, so what is still there was never saved.
+    assert [(r["partial"], r["duration_seconds"]) for r in history.read_records()] == [(False, 900)]
 
 
 # ---------------------------------------------------------------------------
@@ -781,6 +804,7 @@ def test_session_end_persists_median_pace_and_primes_next_session(no_audio):
         + [""] * 60 + ["enter"] + ["enter"]
         + [""] * 80 + ["enter"] + ["enter"]
         + [""] * 160 + ["enter"]
+        + LEAVE
     )
 
     play_cassette(cass, now=clock.now, read_key=keys, sleep=clock.sleep)
@@ -812,7 +836,7 @@ def test_only_run_persists_paces_too(no_audio):
 
 
 def test_failure_prompt_time_is_excluded_from_learned_pace(make_player):
-    """Time spent typing into the get_failure_reps prompt (un-pausable, no
+    """Time spent typing into the "How many?" prompt (un-pausable, no
     timer compensation) is thinking-and-typing, not set work: only the set
     screen's own 20s may enter the pace medians — the prompt idle time used
     to double the learned pace, in both play_group and play_single_set."""
@@ -859,7 +883,7 @@ def test_hold_only_session_writes_no_paces(no_audio):
 
     cass = load_cassette_from_dict(cassette(timed_group(seconds=3)))
     clock = FakeClock()
-    keys = ScriptedKeys(["enter"])
+    keys = ScriptedKeys(["enter"] + [""] * 30 + LEAVE)  # the hold elapses, then finish
 
     play_cassette(cass, now=clock.now, read_key=keys, sleep=clock.sleep)
 
@@ -883,3 +907,272 @@ def test_short_sets_list_is_padded_and_plays_through(make_player):
     assert [s.reps for s in squat.sets] == [12, 12, 12]
     assert [s.actual_reps for s in squat.sets] == [12, 12, 12]
     assert h.player.is_complete()
+
+
+# ---------------------------------------------------------------------------
+# What the voice says when
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def speech(monkeypatch):
+    """(line, interrupts) as spoken by the player, and "hush" where it cut off
+    what was still being said."""
+    lines = []
+
+    def say_line(line, *, interrupt=False):
+        lines.append((line, interrupt))
+
+    monkeypatch.setattr(player_mod, "speak", say_line)
+    monkeypatch.setattr(player_mod, "say", say_line)
+    monkeypatch.setattr(player_mod, "terminate_say", lambda: lines.append("hush"))
+    return lines
+
+
+def test_the_line_after_a_key_replaces_the_one_before(make_player, speech):
+    raw = group(ex("Squat", 10), rounds=2)
+    raw |= {"voice_intro": "Squats.", "voice_round_complete": ["One.", "Two."],
+            "voice_group_complete": "Squats done."}
+    h = make_player(cassette(raw), keys=keys_to_finish(2))
+    h.run()
+    # Each round line answers an Enter. "Squats done." follows by itself, so
+    # it waits for "Two." to end.
+    assert speech == [
+        ("Squats.", True), ("One.", True), ("Two.", True), ("Squats done.", False),
+    ]
+
+
+def test_a_hold_that_runs_out_lets_the_done_be_heard(make_player, speech):
+    raw = group({"name": "Plank", "reps": 5, "timed": True})
+    raw |= {"voice_intro": "Plank time.", "voice_round_complete": ["Good."]}
+    make_player(cassette(raw), keys=["enter"]).run()
+    assert speech == [("Plank time.", True), ("Good.", False)]
+
+
+def test_starting_a_hold_early_drops_what_is_being_said(make_player, speech):
+    """The countdown waits for the voice, so nothing stale may hold it up."""
+    raw = group(ex("Squat", 10), {"name": "Plank", "reps": 5, "timed": True}, type="superset")
+    make_player(cassette(raw), keys=["enter", "enter"]).run()
+    assert speech == ["hush"]
+
+
+def test_a_cancelled_jump_does_not_cut_the_voice(make_player, speech):
+    raw = group(ex("Squat", 10), rounds=2)
+    raw |= {"voice_intro": "Squats.", "voice_round_complete": ["One.", "Two."]}
+    h = make_player(cassette(raw), keys=["enter", "j", "esc", "enter", "enter", "enter"])
+    h.run()
+    assert "hush" not in speech
+    assert [line for line, _ in speech] == ["Squats.", "One.", "Two."]
+
+
+def test_a_skip_is_announced_at_once(make_player, speech):
+    h = make_player(cassette(group(ex("Squat", 10))), keys=["enter", "s"])
+    h.run()
+    assert speech == [("Skipping Squat", True)]
+
+
+def test_a_caption_goes_with_the_screen_it_belongs_to(make_player, no_audio):
+    raw = group(ex("Squat", 10), rounds=2)
+    raw |= {"voice_intro": "Squats.", "voice_round_complete": ["One down.", None]}
+    captions = []
+
+    def look():
+        captions.append(tts.current_caption()[0])
+        return "enter"
+
+    h = make_player(cassette(raw))
+    h.player.read_key = look
+    h.run()
+    # setup, first set, rest, second set
+    assert captions == ["Next up: Squat", "Squats.", "One down.", ""]
+
+
+def test_a_context_note_without_a_line_is_not_given_the_one_before(make_player, no_audio):
+    raw = cassette(group(ex("Squat", 10)))
+    raw["context_exercises"] = [
+        {"name": "Treadmill", "note": "", "voice": "Treadmill first."},
+        {"name": "Foam roller", "note": "Slowly."},
+    ]
+    captions = []
+
+    def look():
+        captions.append(tts.current_caption()[0])
+        return "enter"
+
+    h = make_player(raw)
+    h.player.read_key = look
+    h.player.open(h.live)
+    assert captions == ["Treadmill first.", ""]
+
+
+def test_a_pause_is_not_what_rep_talks_about(make_player, no_audio):
+    raw = group(ex("Squat", 10)) | {"voice_intro": "Squats."}
+    keys, captions = iter(["enter", "p", "", "p", "enter"]), []
+
+    def look():
+        captions.append(tts.current_caption()[0])
+        return next(keys)
+
+    h = make_player(cassette(raw))
+    h.player.read_key = look
+    h.run()
+    assert captions == ["Next up: Squat", "Squats.", "", "", ""]
+
+
+def test_done_is_said_after_the_chime(make_player, no_audio, monkeypatch):
+    monkeypatch.setattr(player_mod, "play_sound", lambda sound: no_audio.spoken.append(sound))
+    raw = group({"name": "Plank", "reps": 5, "timed": True}) | {"voice_group_complete": "Good."}
+    make_player(cassette(raw), keys=["enter"]).run()
+    assert no_audio.spoken[-3:] == [b"session_complete", "Done", "Good."]
+
+
+def test_a_skip_at_the_end_does_not_talk_over_the_finale(no_audio, monkeypatch):
+    order = []
+    monkeypatch.setattr(player_mod, "say", lambda line, **_how: order.append(line))
+    monkeypatch.setattr(player_mod, "terminate_say", lambda: order.append("hush"))
+    monkeypatch.setattr(player_mod, "play_sound", order.append)
+    clock = FakeClock()
+    play_cassette(
+        load_cassette_from_dict(cassette(group(ex("Squat", 10)), group(ex("Row", 10)))),
+        now=clock.now, sleep=clock.sleep,
+        read_key=ScriptedKeys(["enter", "enter", "enter", "s", *LEAVE]),
+    )
+    assert order[-3:] == ["Skipping Row", "hush", b"session_complete"]
+
+
+@pytest.mark.parametrize("empty", [{"type": "warmup", "groups": []}, {"type": "warmup"}])
+@pytest.mark.parametrize("before", [1, 2])
+def test_a_workout_may_begin_with_empty_phases(no_audio, empty, before):
+    raw = cassette(group(ex("Squat", 10), rounds=2))
+    raw["phases"][:0] = [dict(empty) for _ in range(before)]
+    clock, cass = FakeClock(), load_cassette_from_dict(raw)
+    play_cassette(
+        cass, now=clock.now, sleep=clock.sleep,
+        read_key=ScriptedKeys([*keys_to_finish(2), *LEAVE]),
+    )
+    assert [s.actual_reps for s in all_sets(cass.phases[before].groups[0])] == [10, 10]
+
+
+def test_every_workout_gives_the_voices_another_chance(make_player, monkeypatch):
+    chances = []
+    monkeypatch.setattr(player_mod, "retry_voices", lambda: chances.append(1))
+    h = make_player(cassette(group(ex("Squat", 10))), keys=["enter", "enter"])
+    h.player.prepare_voice()
+    h.run()
+    assert chances == [1]
+
+
+def test_lines_are_rendered_ahead_unless_muted(make_player, monkeypatch):
+    prepared = []
+    monkeypatch.setattr(player_mod, "prerender", lambda lines: prepared.extend(filter(None, lines)))
+    raw = cassette(group(ex("Squat", 10)), group(ex("Row", 10)))
+    raw["voice"] = {"session_intro": "Welcome.", "session_complete": "All done."}
+    raw["phases"][0]["groups"][0]["voice_intro"] = "Squats."
+
+    audio.settings.muted = True
+    h = make_player(raw, keys=["enter", "enter", "enter", "enter"])
+    h.play_group()
+    h.player.prepare_voice()
+    assert prepared == []
+
+    audio.settings.muted = False
+    h.player.run(h.live)
+    assert "Next up: Row" in prepared
+    assert "All done." in prepared
+    assert "Squats." not in prepared  # that group is done
+    assert len(prepared) == len(set(prepared))
+
+
+# ---------------------------------------------------------------------------
+# Already did it, beats, corrections, pace
+# ---------------------------------------------------------------------------
+
+def test_did_it_records_the_group_without_learning_a_pace(make_player, no_audio):
+    raw = group(ex("Squat", 10), ex("Row", 12), type="superset", rounds=2)
+    raw["voice_group_complete"] = "Superset done."
+    h = make_player(cassette(raw, group(ex("Curl", 8))), keys=["d", "enter", "enter"])
+    h.run()
+    first = h.cassette.phases[0].groups[0]
+    assert [s.actual_reps for s in all_sets(first)] == [10, 10, 12, 12]
+    assert not first.skipped
+    assert list(h.player.set_durations_by_name) == []  # Curl was tapped through
+    assert no_audio.sounds == [b"group_complete", b"session_complete"]
+    assert "Superset done." in no_audio.spoken
+
+
+def test_did_it_after_some_rounds_keeps_what_was_recorded(make_player):
+    h = make_player(cassette(group(ex("Squat", 10), rounds=3)), keys=["d"])
+    sets = h.cassette.phases[0].groups[0].exercises[0].sets
+    sets[1].actual_reps, sets[1].failure = 7, True  # done earlier, by a jump
+    h.run()
+    assert [(s.actual_reps, s.failure) for s in sets] == [(10, False), (7, True), (10, False)]
+
+
+def test_a_typed_count_above_the_target_is_a_beat(make_player):
+    h = make_player(cassette(group(ex("Squat", 10))), keys=["enter", "1", "2", "enter"])
+    h.run()
+    [squat] = all_sets(h.cassette.phases[0].groups[0])
+    assert (squat.actual_reps, squat.failure) == (12, False)
+
+
+def test_a_corrected_set_is_saved(make_player):
+    """e on the rest screen fixes the set just done; a crash right after must
+    not bring the old number back."""
+    keys = ["enter", "enter", "e", "7", "enter"]  # setup, set, fix it
+    h = make_player(cassette(group(ex("Squat", 10), rounds=2)), keys=keys)
+
+    def read_key():
+        if not h.keys.queue:
+            raise KeyboardInterrupt
+        return h.keys()
+
+    h.player.read_key = read_key
+    with pytest.raises(KeyboardInterrupt):
+        h.run()
+    [saved] = load_state_data()["groups_state"]
+    assert [s["actual_reps"] for s in saved["sets"][0]] == [7, None]
+
+
+def test_a_skip_is_saved_at_once(make_player):
+    h = make_player(cassette(group(ex("Squat", 10)), group(ex("Row", 10))), keys=["s"])
+    h.play_group()
+    assert [g["skipped"] for g in load_state_data()["groups_state"]] == [True, False]
+
+
+def test_sets_tapped_through_or_left_open_teach_no_pace(make_player):
+    h = make_player(cassette(group(ex("Squat", 10), rounds=3)))
+    steps = iter([
+        "enter", "enter", "enter",  # setup, a set in no time, rest
+        20, "enter", "enter",       # a set, rest
+        4000, "enter",              # a set that was left open
+    ])
+
+    def read_key():
+        step = next(steps)
+        return step if isinstance(step, str) else h.clock.advance(step) or ""
+
+    h.player.read_key = read_key
+    h.run()
+    assert h.player.rep_set_durations == [pytest.approx(20, abs=0.5)]
+
+
+def test_a_full_disk_does_not_end_the_workout(make_player, monkeypatch):
+    def full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(player_mod, "save_state", full)
+    h = make_player(cassette(group(ex("Squat", 10))), keys=["enter", "enter"])
+    h.run()
+    assert h.player.is_complete()
+
+
+def test_a_resumed_workout_does_not_start_over_with_the_intro(no_audio):
+    raw = cassette(group(ex("Squat", 10), rounds=2), title="Resumed")
+    raw["voice"] = {"session_intro": "Welcome."}
+    raw["context_exercises"] = [{"name": "Walk", "note": "", "voice": "Walk today."}]
+    cass = load_cassette_from_dict(raw)
+    all_sets(cass.phases[0].groups[0])[0].actual_reps = 10
+    clock = FakeClock()
+    play_cassette(
+        cass, now=clock.now, read_key=ScriptedKeys(["enter", *LEAVE]), sleep=clock.sleep,
+    )
+    assert "Welcome." not in no_audio.spoken
+    assert "Walk today." not in no_audio.spoken
