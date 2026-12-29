@@ -414,7 +414,7 @@ class TestWhereTheSecretGoes:
     def test_redirect_to_another_host_names_it(self):
         headers = {"Location": "https://login.example.com/x?token=abc"}
         error = mm._redirect_error("chat.example.com", headers)
-        assert "login.example.com" in error and "abc" not in error
+        assert error == "chat.example.com points to login.example.com. Set up with that address"
         assert "\x1b" not in mm._redirect_error("chat.example.com", {"Location": "https://\x1b[31m/"})
 
     def test_proxy_is_bypassed_for_this_machine(self, stub, token, monkeypatch):
@@ -781,7 +781,7 @@ class TestSetup:
         dialog = Dialog([server.link, "y"])
         assert dialog.run() == 0
         assert not mm.secret_file().exists()
-        assert mm.SECRET_ENV in dialog.text and TOKEN not in dialog.text
+        assert "from the environment" in dialog.text and TOKEN not in dialog.text
 
     def test_running_again_keeps_the_saved_token_and_countdown(self, server):
         Dialog([server.link, "y"], [TOKEN]).run()

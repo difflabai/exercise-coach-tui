@@ -690,7 +690,7 @@ def _set_up(ask, ask_secret, say) -> int:
         secret = _load_secret(url)
         if not secret:
             raise _SetupError(f"{SECRET_ENV} holds neither a token nor a webhook URL")
-        say(f"Using the token from {SECRET_ENV}.")
+        say("Using the token from the environment.")
     else:
         # A saved token is only ever offered to the server it was saved for.
         saved = _load_secret(url) if old and old.url == url else ""
